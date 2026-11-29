@@ -88,32 +88,37 @@ class AvailabilitySearch
 
   # 開始日から営業日を最大 MAX_BUSINESS_DAYS 件まで集める。
   # 全範囲を走査せず、上限件数 +1 を見つけた時点で打ち切る（DoS 防止）。
+  # 上限件数を超えた最初の営業日か、走査上限に達した次の日を未検索の初日として返す。
   def business_dates_in_range(start_date, end_date)
     dates = []
     date = start_date
     scanned = 0
     while date <= end_date && scanned < MAX_SCAN_DAYS
       dates << date if self.class.business_day?(date, @settings["business_days"])
-      return [dates.first(MAX_BUSINESS_DAYS), true] if dates.size > MAX_BUSINESS_DAYS
+      return [dates.first(MAX_BUSINESS_DAYS), true, date] if dates.size > MAX_BUSINESS_DAYS
 
       date += 1
       scanned += 1
     end
-    [dates, false]
+    [dates, false, date <= end_date ? date : nil]
   end
 
   # 範囲全体のイベントを 1 回で取得し、各日の空き候補を算出する（日ごとの API 呼び出しを避ける）。
   # 過去・直前すぎる枠（now + リードタイムより手前）は表示候補から除外する。
   def slots_by_date(dates, duration_minutes, now)
     events = fetch_events(dates.first, dates.last)
-    dates.map do |d|
-      slots = finder.find(date: d, duration_minutes: duration_minutes, busy_events: events)
-      [d, slots.reject { |slot| self.class.too_soon?(slot.starts_at, now: now) }]
+    dates.map do |date|
+      slots = slots_on_date(date, duration_minutes, events)
+      [date, slots.reject { |slot| self.class.too_soon?(slot.starts_at, now: now) }]
     end
   end
 
+  def slots_on_date(date, duration_minutes, events)
+    finder.find(date: date, duration_minutes: duration_minutes, busy_events: events)
+  end
+
   def candidate_slots(date, duration_minutes)
-    finder.find(date: date, duration_minutes: duration_minutes, busy_events: fetch_events(date, date))
+    slots_on_date(date, duration_minutes, fetch_events(date, date))
   end
 
   def finder

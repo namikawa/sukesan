@@ -53,8 +53,9 @@ end
 get "/settings" do
   require_admin_page!
   @settings = SettingsStore.load
-  # 発行直後の API キーは本人セッションで一度だけ表示する（取り出しと同時に削除。再表示不可）。
+  # 発行直後のキーは本人セッションで一度だけ表示する（取り出しと同時に削除）。
   @new_api_key = session.delete(:new_api_key)
+  @new_scheduling_api_key = session.delete(:new_scheduling_api_key)
   erb :settings
 end
 
@@ -118,11 +119,7 @@ post "/settings/api_keys" do
   scope = normalize_api_key_scope(params[:scope])
   key = SecureRandom.hex(32)
   entry = { "digest" => Digest::SHA256.hexdigest(key), "created_at" => Time.now.iso8601, "scope" => scope }
-  error = SettingsStore.update do |current|
-    keys = stored_api_keys(current)
-    invalid = api_key_label_error(label, keys)
-    invalid ? [nil, invalid] : [current.merge("api_keys" => keys.merge(label => entry)), nil]
-  end
+  error = save_issued_api_key(label, entry)
   if error
     session[:flash] = error
     redirect "/settings"
@@ -148,6 +145,44 @@ post "/settings/api_keys/delete" do
     session[:flash] = "API キーを削除しました。"
   else
     session[:flash] = "指定された API キーが見つかりません。"
+  end
+  redirect "/settings"
+end
+
+post "/settings/scheduling_api_keys" do
+  require_admin!
+  label = params[:label].to_s.strip
+  key = SecureRandom.hex(32)
+  entry = { "id" => SecureRandom.uuid, "digest" => Digest::SHA256.hexdigest(key), "created_at" => Time.now.iso8601 }
+  error = save_issued_api_key(label, entry, field: ApiHelpers::SCHEDULING_API_KEY_FIELD)
+  if error
+    session[:flash] = error
+    redirect "/settings"
+  end
+
+  AuditLog.record(:api_key_issued, ip: client_ip, target: "#{label} scope=scheduling")
+  session[:new_scheduling_api_key] = { "label" => label, "key" => key }
+  redirect "/settings"
+end
+
+post "/settings/scheduling_api_keys/delete" do
+  require_admin!
+  label = params[:label].to_s
+  id = params[:id].to_s
+  field = ApiHelpers::SCHEDULING_API_KEY_FIELD
+  removed = SettingsStore.update do |current|
+    keys = stored_api_keys(current, field: field)
+    # 削除フォームを開いた後に同じラベルで再発行されても、新しいキーを失効させない。
+    entry = keys[label]
+    next [nil, false] unless entry.is_a?(Hash) && entry["id"] == id
+
+    [current.merge(field => keys.except(label)), true]
+  end
+  if removed
+    AuditLog.record(:api_key_revoked, ip: client_ip, target: "#{label} scope=scheduling")
+    session[:flash] = "日程調整専用キーを削除しました。"
+  else
+    session[:flash] = "指定された日程調整専用キーが見つかりません。"
   end
   redirect "/settings"
 end

@@ -5,6 +5,7 @@ require "time"
 require "securerandom"
 require "oauth2"
 require_relative "event"
+require_relative "google_scheduling_events"
 
 # Google Calendar API (v3) を呼び出すクライアント。
 # OAuth2::AccessToken を受け取り、その認可で API を実行する。
@@ -27,16 +28,19 @@ class GoogleCalendarClient
   end
 
   # 指定期間のイベント一覧を取得する。繰り返し予定は singleEvents で展開する。
-  # nextPageToken を辿って全ページを取得する。
-  def list_events(time_min:, time_max:)
+  # 日程調整用の取得では、全ページを確認できなければ候補を返さないよう例外にする。
+  def list_events(time_min:, time_max:, for_scheduling: false)
     items = []
     page_token = nil
+    query = for_scheduling ? GoogleSchedulingEvents::QUERY : {}
     MAX_PAGES.times do
-      body = fetch_events_page(time_min, time_max, page_token)
-      items.concat(body["items"] || [])
+      body = fetch_events_page(time_min, time_max, page_token, query)
+      items.concat(event_page_items(body, for_scheduling))
       page_token = body["nextPageToken"]
       break if page_token.nil? || page_token.empty?
     end
+    return GoogleSchedulingEvents.parse_items(items, page_token) if for_scheduling
+
     items.map { |item| build_event(item) }
   end
 
@@ -123,14 +127,16 @@ class GoogleCalendarClient
 
   private
 
-  def fetch_events_page(time_min, time_max, page_token)
+  def event_page_items(body, for_scheduling)
+    for_scheduling ? GoogleSchedulingEvents.page_items(body) : (body["items"] || [])
+  end
+
+  def fetch_events_page(time_min, time_max, page_token, query)
     params = {
       timeMin: time_min.getutc.iso8601,
       timeMax: time_max.getutc.iso8601,
-      singleEvents: true,
-      orderBy: "startTime",
-      maxResults: PAGE_SIZE
-    }
+      singleEvents: true, orderBy: "startTime", maxResults: PAGE_SIZE
+    }.merge(query)
     params[:pageToken] = page_token if page_token
     JSON.parse(@token.get("#{BASE}/calendars/#{CALENDAR_ID}/events", params: params).body)
   end

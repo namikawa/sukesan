@@ -10,6 +10,7 @@ gem "erubi"      # ERB テンプレートの HTML 自動エスケープ（XSS �
 gem "fiddle"     # サーバログ切替時に stdout/stderr の FD を原子的に差し替える
 gem "google-cloud-firestore" # 本番データストア（STORE_BACKEND=firestore）
 gem "holiday_jp" # 日本の祝日判定（内閣府データ由来・gem 同梱でネットワーク不要）。空き候補から祝日を除外
+gem "mcp", "~> 1.12" # ローカルの stdio MCP サーバ
 gem "oauth2"     # Google / Microsoft の OAuth2 認可フローとトークン管理
 gem "puma"       # アプリケーションサーバ
 gem "rackup"     # Sinatra クラシック起動（run!）のサーバハンドラ（Rackup::Handler）に必須

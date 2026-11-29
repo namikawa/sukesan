@@ -6,25 +6,38 @@
 # 認証・認可（deny-by-default）は before フィルタでまとめて行い、各ルートは業務ロジックに徹する。
 # セッションは使わない・変更しない（API はステートレス）。
 before "/api/*" do
-  # 発行済みキー（管理画面で発行・ダイジェスト保存）が 1 つもなければ API 自体が存在しない扱い。
+  scheduling = scheduling_api_request?
+  # 共通の no-store 判定が適用される /api/ 配下で日程調整を提供する。
+  halt 404 if scheduling && !request.path_info.start_with?("/api/")
+
+  api_keys = scheduling ? stored_api_keys(field: ApiHelpers::SCHEDULING_API_KEY_FIELD) : stored_api_keys
+  # 対象 API のキーが発行されていなければ API 自体が存在しない扱い。
   # 404 は not_found ハンドラが body を組み立てる（API パスなら JSON エンベロープ）。
-  api_keys = stored_api_keys
   halt 404 if api_keys.empty?
 
   # loopback 限定。偽装できない REMOTE_ADDR で判定する（APP_TRUST_PROXY=true でも X-Forwarded-For は見ない）。
   api_error!(403, "forbidden", "この API はローカルホストからのみ利用できます。") unless loopback?
 
-  # Authorization: Bearer <キー> のみ。一致したキーのラベルを以後の識別子（レート制限・監査）に、
-  # スコープを書き込み系の認可（require_write_scope!）に使う。
-  @api_label, @api_scope = authenticate_api_key(api_keys)
-  if @api_label.nil?
+  @api_label, entry = authenticate_api_key(api_keys)
+  @scheduling_api_key_id = entry&.fetch("id", nil) if scheduling
+  if @api_label.nil? || (scheduling && @scheduling_api_key_id.to_s.empty?)
     AuditLog.record(:api_auth_failed, ip: remote_addr)
     api_error!(401, "unauthorized", "認証に失敗しました。")
   end
 
-  # レート制限はキーのラベル単位（IP ではなくキーで数える）。
-  api_error!(429, "rate_limited", "リクエストが多すぎます。しばらく時間をおいてください。") unless API_LIMITER.allow?(@api_label)
+  # 従来 API はラベル、日程調整は発行ごとの ID で数える。
+  limit_key = scheduling ? [:scheduling, @scheduling_api_key_id] : @api_label
+  api_error!(429, "rate_limited", "リクエストが多すぎます。しばらく時間をおいてください。") unless API_LIMITER.allow?(limit_key)
 
+  if scheduling
+    unless request.get?
+      AuditLog.record(:api_scope_denied, ip: remote_addr, target: @api_label)
+      api_error!(403, "insufficient_scope", "日程調整専用キーでは照会のみ利用できます。")
+    end
+    next
+  end
+
+  @api_scope = normalize_api_key_scope(entry["scope"])
   # 書き込み系（POST）は write スコープを必須とし、より厳しいレート制限を重ねる。
   # ルートごとに書くと適用漏れが起きるため、ここで一律に課す（この API は POST＝書き込み）。
   if request.post?
@@ -368,3 +381,5 @@ post "/api/v1/holds/:id/cancel" do
                         via: @api_label)
   api_json("id" => audit_ticket_id(token), "status" => "cancelled", "failed_deletes" => result.failed_deletes)
 end
+
+require_relative "scheduling_api"
