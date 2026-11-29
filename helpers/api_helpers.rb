@@ -7,10 +7,11 @@ require "digest"
 #
 # 方針（deny-by-default）:
 # - API キーは管理画面（/settings）で発行し、SettingsStore に SHA-256 ダイジェストのみ保存する
-#   （生のキーは発行直後に一度だけ表示し、永続化しない）。発行済みキーが 1 つもなければ /api/ 配下は 404。
+#   （生のキーは発行直後に一度だけ表示し、永続化しない）。対象 API のキーが未発行なら 404。
 # - 接続元は loopback（127.0.0.1 / ::1）限定。判定は偽装できない REMOTE_ADDR を使う。
 # - 認証は Authorization: Bearer <キー> のみ。照合は定数時間比較（ダイジェスト同士＝固定長で比較）。
 # - キーは read / write のスコープを持ち、書き込み系は write を要求する（write は read を包含する）。
+# - 日程調整 API は別に保存された日程調整専用キーで照会する。
 #
 # レスポンス（ドメインオブジェクト → JSON 用 Hash）の整形は ApiSerializers に分離している。
 module ApiHelpers
@@ -21,6 +22,10 @@ module ApiHelpers
   # API キーのスコープ。read は参照のみ、write は参照＋書き込み（予定の作成・削除など）。
   API_KEY_SCOPES = %w[read write].freeze
   DEFAULT_API_KEY_SCOPE = "read"
+  SCHEDULING_API_KEY_FIELD = "scheduling_api_keys"
+
+  # Sinatra と同じパス照合を使い、パーセントエンコードされたパスにも同じ認可を適用する。
+  SCHEDULING_API_PATH = Mustermann.new("/api/v1/scheduling", "/api/v1/scheduling/*").freeze
 
   # loopback とみなす接続元アドレス（REMOTE_ADDR）。IPv4/IPv6 のループバックのみ許可する。
   LOOPBACK_ADDRS = ["127.0.0.1", "::1"].freeze
@@ -40,10 +45,23 @@ module ApiHelpers
     API_KEY_SCOPES.include?(scope) ? scope : DEFAULT_API_KEY_SCOPE
   end
 
-  # 保存済みの発行キー一覧（{ ラベル => { "digest" =>…, "created_at" =>…, "scope" =>… } }）。未発行なら空ハッシュ。
-  def stored_api_keys(settings = SettingsStore.load)
-    keys = settings["api_keys"]
+  # ラベルをキーとする保存済みの発行キー一覧。未発行なら空ハッシュ。
+  def stored_api_keys(settings = SettingsStore.load, field: "api_keys")
+    keys = settings[field]
     keys.is_a?(Hash) ? keys : {}
+  end
+
+  def scheduling_api_request?
+    !SCHEDULING_API_PATH.match(request.path_info).nil?
+  end
+
+  # 件数とラベルの検証は保存と同じトランザクションで行う。
+  def save_issued_api_key(label, entry, field: "api_keys")
+    SettingsStore.update do |current|
+      keys = stored_api_keys(current, field: field)
+      invalid = api_key_label_error(label, keys)
+      invalid ? [nil, invalid] : [current.merge(field => keys.merge(label => entry)), nil]
+    end
   end
 
   # 発行フォームのラベル検証。問題があればエラーメッセージ、なければ nil を返す。
@@ -69,7 +87,7 @@ module ApiHelpers
     request.env["REMOTE_ADDR"].to_s
   end
 
-  # Authorization: Bearer <キー> を検証し、一致したキーの [ラベル, スコープ] を返す（不一致・ヘッダ無しは nil）。
+  # Authorization: Bearer <キー> を検証し、一致したキーの [ラベル, 保存情報] を返す。
   # 提示されたキーを SHA-256 hex 化し、保存済みダイジェストと定数時間比較する
   # （ダイジェスト同士＝固定長の比較で、キー本体の長さも漏らさない）。
   def authenticate_api_key(keys)
@@ -78,10 +96,9 @@ module ApiHelpers
     return nil if presented.nil? || presented.empty?
 
     presented_digest = Digest::SHA256.hexdigest(presented)
-    label, info = keys.find { |_key_label, entry| Rack::Utils.secure_compare(presented_digest, entry["digest"].to_s) }
-    return nil if label.nil?
-
-    [label, normalize_api_key_scope(info["scope"])]
+    keys.find do |_label, entry|
+      entry.is_a?(Hash) && Rack::Utils.secure_compare(presented_digest, entry["digest"].to_s)
+    end
   end
 
   # 書き込み系エンドポイントで write スコープを要求する（before フィルタで認証済みの @api_scope を見る）。

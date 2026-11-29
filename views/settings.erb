@@ -115,7 +115,7 @@
 </form>
 
 <h2 class="title is-5 mt-6">他システム向け API キー</h2>
-<p class="block"><small>同一マシン上の他システムから <code>/api/v1</code> 配下の API を利用するためのキーです。キーは発行時に一度だけ表示され、サーバにはダイジェストのみ保存されます。権限は read（参照のみ）と write（参照＋予定の作成・削除）から選びます。</small></p>
+<p class="block"><small>同一マシン上の他システムと連携するためのキーです。キーは発行時に一度だけ表示され、サーバにはダイジェストのみ保存されます。権限は read（参照のみ）と write（参照＋予定の作成・削除）から選びます。</small></p>
 
 <% if @new_api_key %>
   <div class="notification is-warning">
@@ -156,7 +156,7 @@
   </form>
 
   <%# ヘルパ側の型検証（Hash 以外は空扱い）を通す。ルートの検証・認証と同じ読み出し経路に揃える。 %>
-  <% api_keys = stored_api_keys %>
+  <% api_keys = stored_api_keys(@settings) %>
   <% if api_keys.any? %>
     <table class="table is-fullwidth mt-4">
       <thead>
@@ -174,6 +174,62 @@
               <form method="post" action="/settings/api_keys/delete">
                 <input type="hidden" name="authenticity_token" value="<%= csrf_token %>">
                 <input type="hidden" name="label" value="<%= label %>">
+                <button type="submit" class="button is-small is-light">削除</button>
+              </form>
+            </td>
+          </tr>
+        <% end %>
+      </tbody>
+    </table>
+  <% end %>
+</div>
+
+<h2 class="title is-5 mt-6">日程調整専用キー</h2>
+<p class="block"><small>ローカルの MCP クライアントで日程調整の空き候補を照会するためのキーです。紛失したときは、該当するキーを削除して発行し直してください。</small></p>
+
+<% if @new_scheduling_api_key %>
+  <div class="notification is-warning">
+    <p>「<%= @new_scheduling_api_key["label"] %>」の日程調整専用キーを発行しました。<strong>この画面を離れると再表示できません。</strong></p>
+    <p class="mt-2">
+      <code id="new-scheduling-api-key"><%= @new_scheduling_api_key["key"] %></code>
+      <button type="button" data-target="new-scheduling-api-key" class="button is-small ml-2 copy-btn">コピー</button>
+    </p>
+  </div>
+<% end %>
+
+<div class="box">
+  <form method="post" action="/settings/scheduling_api_keys">
+    <input type="hidden" name="authenticity_token" value="<%= csrf_token %>">
+    <div class="field">
+      <label class="label" for="scheduling-key-label">システム名</label>
+      <div class="control">
+        <input class="input" id="scheduling-key-label" type="text" name="label"
+               maxlength="<%= ApiHelpers::MAX_API_KEY_LABEL_LENGTH %>" required>
+      </div>
+    </div>
+    <div class="field">
+      <div class="control">
+        <button type="submit" class="button is-primary">発行</button>
+      </div>
+    </div>
+  </form>
+
+  <% scheduling_api_keys = stored_api_keys(@settings, field: ApiHelpers::SCHEDULING_API_KEY_FIELD) %>
+  <% if scheduling_api_keys.any? %>
+    <table class="table is-fullwidth mt-4">
+      <thead>
+        <tr><th>システム名</th><th>作成日時</th><th></th></tr>
+      </thead>
+      <tbody>
+        <% scheduling_api_keys.each do |label, info| %>
+          <tr>
+            <td><%= label %></td>
+            <td><%= format_iso(info["created_at"]) %></td>
+            <td class="has-text-right">
+              <form method="post" action="/settings/scheduling_api_keys/delete">
+                <input type="hidden" name="authenticity_token" value="<%= csrf_token %>">
+                <input type="hidden" name="label" value="<%= label %>">
+                <input type="hidden" name="id" value="<%= info["id"] %>">
                 <button type="submit" class="button is-small is-light">削除</button>
               </form>
             </td>

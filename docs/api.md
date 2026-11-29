@@ -20,9 +20,9 @@
 
 ## 有効化と接続
 
-- `/settings` で API キーを 1 つ以上発行したときだけ有効になります。発行済みキーが 1 つもなければ `/api/` 配下のすべてのリクエストが 404 `not_found` を返します（API 自体が存在しない扱い）。
-- 接続元は loopback（`127.0.0.1` / `::1`）に限定されます。判定には偽装できない `REMOTE_ADDR` を使うため、`X-Forwarded-For` では回避できません。loopback 以外は 403 `forbidden` です。
-- 前段プロキシ経由でリクエストが届く環境（Cloud Run など）では `REMOTE_ADDR` が loopback にならないため、この API は利用できません。同一マシン上の別プロセス向けの機能です。
+- `/settings` で用途に合ったキーを発行すると、そのキーに対応するAPIが有効になります。通常のAPIには参照・書き込みキーを、秘書の空き検索には日程調整専用キーを使います。
+- SUKESAN は直接接続してきた相手の `REMOTE_ADDR` を確認します。loopback（`127.0.0.1` / `::1`）以外は 403 `forbidden` になります。`X-Forwarded-For` はこの判定に使いません。
+- 同じマシンのリバースプロキシが loopback に転送すると、外部からのリクエストでも SUKESAN にはプロキシの loopback アドレスが見えます。Web 画面を公開する場合は、公開側で `/api/` 配下を転送対象から除外し、API クライアントにはローカル専用の接続先を設定してください。
 
 ## 認証と権限
 
@@ -34,7 +34,7 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 
 ### キーの発行と失効
 
-キーは管理画面 `/settings` で発行します。
+通常のAPIキーは管理画面 `/settings` で発行します。日程調整専用キーも同じ画面で個別に発行・失効できます。専用キーで照会できるのは [秘書の空き候補](#get-apiv1schedulingavailability) だけです。
 
 | 項目 | 内容 |
 |---|---|
@@ -62,11 +62,11 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 
 エラーの切り分けのため、判定は次の順に行われます。
 
-1. 発行済みキーが 0 件 → 404 `not_found`
+1. 対象の用途で発行済みのキーが 0 件 → 404 `not_found`
 2. 接続元が loopback でない → 403 `forbidden`
 3. キーが一致しない → 401 `unauthorized`
 4. 参照・書き込み共通のレート制限を超過 → 429 `rate_limited`
-5. POST かつ `read` キー → 403 `insufficient_scope`
+5. POST かつ `read` キー、または日程調整専用キーで GET 以外 → 403 `insufficient_scope`
 6. POST の追加レート制限を超過 → 429 `rate_limited`
 7. 各エンドポイントの入力検証 → 400
 8. Google カレンダー未連携 → 503（入力検証の後に判定する）
@@ -111,7 +111,8 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 
 | 対象 | 上限 | 単位 |
 |---|---|---|
-| すべてのリクエスト | 60 回 / 60 秒 | API キーのシステム名（ラベル）ごと |
+| 参照・書き込みキーのリクエスト | 60 回 / 60 秒 | API キーのシステム名（ラベル）ごと |
+| 日程調整専用キーのリクエスト | 60 回 / 60 秒 | 発行した専用キーごと |
 | POST（書き込み系） | 追加で 10 回 / 60 秒 | API キーのシステム名ごと |
 
 - 数え方は 60 秒のスライディングウィンドウです。POST は両方の枠を消費し、GET は書き込み枠を消費しません。
@@ -198,12 +199,13 @@ active/held + 時間経過 → expired
 
 ## エンドポイント
 
-全 12 本です。
+日程調整専用の空き検索と、参照・書き込みキーで利用できる12本の操作があります。
 
 | メソッド | パス | 権限 | 説明 |
 |---|---|---|---|
 | GET | [`/api/v1/calendars/google/events`](#get-apiv1calendarsgoogleevents) | read | 指定日（`date`・既定は当日）のイベント一覧 |
 | GET | [`/api/v1/availability`](#get-apiv1availability) | read | 空き候補の検索（`start_date` / `end_date` / `duration_minutes`） |
+| GET | [`/api/v1/scheduling/availability`](#get-apiv1schedulingavailability) | 日程調整専用 | 秘書が提示できる空き候補を検索 |
 | GET | [`/api/v1/tickets`](#get-apiv1tickets) | read | チケット一覧（`status` / `page` / `per` で絞り込み） |
 | GET | [`/api/v1/tickets/:id`](#get-apiv1ticketsid) | read | チケット 1 件（write かつ未使用ならワンタイム URL も返す） |
 | POST | [`/api/v1/tickets`](#post-apiv1tickets) | write | ワンタイム URL の発行（`ttl_hours`） |
@@ -315,6 +317,14 @@ active/held + 時間経過 → expired
 | `invalid_params` | 400 | `start_date` / `end_date` の欠落・形式不正、`duration_minutes` の欠落・非数値・15 分の倍数でない・0 以下 |
 | `provider_not_connected` | 503 | Google カレンダーが未連携 |
 | `upstream_error` | 502 | Google API 呼び出しが失敗した |
+
+### GET /api/v1/scheduling/availability
+
+日程調整専用キーを使い、`start_date`、`end_date`（どちらも `YYYY-MM-DD`）、`duration_minutes`（15分単位の正の整数）をクエリに指定します。既存の営業時間、営業日、リードタイムに加え、時間指定の予定・仮押さえ、終日の休暇、「予定あり」の終日予定、昼休憩を確保できない枠を除きます。終日の休暇は「空き」表示でもその日を除きます。
+
+応答の `slots` は空き候補の配列です。各候補には時差付きの開始・終了（`starts_at`、`ends_at`）と優先順（`priority`）が付き、所要時間は `duration_minutes` にまとめて返ります。`slots` が空なら、調べた範囲に条件に合う候補がありません。検索上限で未確認の日が残る場合は `unsearched_period` に開始日と終了日が入ります。全期間を調べた場合は `null` です。Googleから必要な予定を取得できなかった場合はエラーを返します。
+
+この操作は照会専用です（`query_only: true`）。`request_id` はこの照会の識別子です。予約や仮押さえは作られません。
 
 ### GET /api/v1/tickets
 
@@ -762,7 +772,7 @@ Idempotency-Key: yamada-20260805-1000
 | `invalid_date` | 400 | `date` の形式が不正 | `GET /api/v1/calendars/google/events` のみ |
 | `unauthorized` | 401 | `Authorization: Bearer` が無い・一致するキーが無い | 全エンドポイント（監査ログ `api_auth_failed`） |
 | `forbidden` | 403 | 接続元が loopback でない | 全エンドポイント |
-| `insufficient_scope` | 403 | `write` 権限が必要 | すべての POST（監査ログ `api_scope_denied`） |
+| `insufficient_scope` | 403 | キーにその操作を許可していない | 参照キーで POST、または日程調整専用キーで GET 以外（監査ログ `api_scope_denied`） |
 | `not_found` | 404 | API キーが未発行、短縮 ID が不明、`slot_starts_at` が保存候補に無い、未定義のパス・メソッド | 全エンドポイント |
 | `slot_taken` | 409 | 空き再検証で枠が使えない、または決定する候補の `[仮ブロック]` が削除・移動されている | `POST /api/v1/bookings`、`POST /api/v1/holds`、`POST /api/v1/holds/:id/confirm` |
 | `invalid_state` | 409 | チケットの状態が操作と合わない | `revoke`、`bookings/:id/cancel`、`holds/:id/*` |
