@@ -41,6 +41,13 @@ RSpec.describe MaskedAccessLogger do
     expect(io.string).to include("/tickets?page=2")
   end
 
+  it "秘書の結果照会の依頼 ID はアクセスログに残さない" do
+    path = "/api/v1/scheduling/requests/availability_#{SecureRandom.uuid}"
+    expect(request(path)["PATH_INFO"]).to eq(path)
+    expect(io.string).to include("/api/v1/scheduling/requests/[FILTERED]")
+    expect(io.string).not_to include("availability_")
+  end
+
   it "実リクエストの env は書き換えない（マスクはログ出力にだけ効く）" do
     env = request("/t/secret-token-value")
     expect(env["PATH_INFO"]).to eq("/t/secret-token-value")

@@ -12,7 +12,8 @@ RSpec.describe "仮押さえ作成中のチケット無効化" do
       revoke_progress = Queue.new
       events = []
       token = TicketStore.create
-      TokenStore.save("access_token" => "fake", "expires_at" => 4_102_444_800)
+      TokenStore.save("access_token" => "fake", "expires_at" => 4_102_444_800,
+                      "scheduling_connection_id" => "hold-account")
       SettingsStore.save("api_keys" => api_keys)
       login_admin!
       csrf = csrf_token
@@ -21,7 +22,7 @@ RSpec.describe "仮押さえ作成中のチケット無効化" do
       availability = double(slot_available?: true)
       client = GoogleCalendarClient.new(OAuth2::AccessToken.new(OAuthClients.google, "fake"))
       service = HoldService.new(lock: BOOKING_LOCK, availability: availability, calendar_client: client,
-                                event_id_key: EVENT_ID_KEY)
+                                event_id_key: EVENT_ID_KEY, connection_id: "hold-account")
       start = Time.now + 86_400
       slots = [[start, start + 1800], [start + 3600, start + 5400]]
 

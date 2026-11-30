@@ -12,9 +12,8 @@ RSpec.describe "OAuth トークン更新失敗時のフォールバック" do
   end
 
   before do
-    allow(TokenStore).to receive(:load).and_return(expired_google)
-    allow(TokenStore).to receive(:load).with(:microsoft).and_return(valid_microsoft)
-    allow(TokenStore).to receive(:with_lock).and_yield
+    TokenStore.save(expired_google)
+    TokenStore.save(valid_microsoft, :microsoft)
     allow(SettingsStore).to receive(:load).and_return(settings)
     allow(SettingsStore).to receive(:save)
     # refresh は恒久失効（invalid_grant）で失敗する。

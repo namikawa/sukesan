@@ -15,7 +15,7 @@ RSpec.describe "他システム向け API /api/v1/availability" do
   let(:date) { future_business_day }
 
   before do
-    allow(TokenStore).to receive(:load).and_return(token_hash)
+    TokenStore.save(token_hash)
     allow(SettingsStore).to receive(:load).and_return(settings)
     stub_request(:get, %r{googleapis\.com/calendar/v3/calendars/primary/events})
       .to_return(status: 200, body: { "items" => [] }.to_json, headers: { "Content-Type" => "application/json" })
@@ -132,7 +132,7 @@ RSpec.describe "他システム向け API /api/v1/availability" do
 
   describe "エラー系" do
     it "未連携（TokenStore.load が nil）は 503（provider_not_connected）" do
-      allow(TokenStore).to receive(:load).and_return(nil)
+      TokenStore.clear
       get_availability
       expect(last_response.status).to eq(503)
       expect(JSON.parse(last_response.body).dig("error", "code")).to eq("provider_not_connected")

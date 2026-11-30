@@ -24,7 +24,8 @@ RSpec.describe BookingService do
     # 登録失敗後の存在確認は既定で「作られていない」（404 相当）。
     allow(calendar_client).to receive(:get_event).and_return(nil)
     allow(TicketStore).to receive(:use!).and_return(true)
-    allow(TicketStore).to receive(:reactivate!)
+    allow(TicketStore).to receive(:reactivate!).and_return(true)
+    allow(TicketStore).to receive(:confirm_calendar_operation!).and_return(true)
   end
 
   def call
@@ -39,7 +40,7 @@ RSpec.describe BookingService do
     # 登録したイベント ID はチケットにも保存する（取消時の削除対象をチケット保存値だけに限るため）。
     expected_id = described_class.event_id("test-event-id-key", "tok")
     expect(TicketStore).to receive(:use!)
-      .with("tok", attrs: ticket_attrs.merge("event_id" => expected_id)).and_return(true)
+      .with("tok", attrs: hash_including(ticket_attrs.merge("event_id" => expected_id)), now: anything).and_return(true)
 
     expect(call.status).to eq(:ok)
   end
@@ -50,7 +51,8 @@ RSpec.describe BookingService do
                    id: "sukesan-external-id")
       .and_return({})
     expect(TicketStore).to receive(:use!)
-      .with("tok", attrs: ticket_attrs.merge("event_id" => "sukesan-external-id")).and_return(true)
+      .with("tok", attrs: hash_including(ticket_attrs.merge("event_id" => "sukesan-external-id")), now: anything)
+      .and_return(true)
 
     result = service.call(token: "tok", event: event, ticket_attrs: ticket_attrs, event_id: "sukesan-external-id")
     expect(result.status).to eq(:ok)
@@ -123,7 +125,7 @@ RSpec.describe BookingService do
       allow(calendar_client).to receive(:get_event)
         .and_return(existing.merge("start" => { "dateTime" => "2026-06-22T14:00:00+09:00" },
                                    "end" => { "dateTime" => "2026-06-22T14:30:00+09:00" }))
-      expect(TicketStore).to receive(:reactivate!).with("tok")
+      expect(TicketStore).to receive(:reactivate!).with("tok").and_return(true)
 
       result = nil
       expect { result = call }.to output(/\[BookingService\] 登録失敗: GoogleCalendarClient::Conflict/).to_stderr
@@ -132,21 +134,21 @@ RSpec.describe BookingService do
 
     it "予定が無ければ（404）:api_failure" do
       allow(calendar_client).to receive(:get_event).and_return(nil)
-      expect(TicketStore).to receive(:reactivate!).with("tok")
+      expect(TicketStore).to receive(:reactivate!).with("tok").and_return(true)
 
       expect { expect(call.status).to eq(:api_failure) }.to output(/\[BookingService\] 登録失敗/).to_stderr
     end
 
     it "削除済み（status: cancelled）の予定なら :api_failure" do
       allow(calendar_client).to receive(:get_event).and_return(existing.merge("status" => "cancelled"))
-      expect(TicketStore).to receive(:reactivate!).with("tok")
+      expect(TicketStore).to receive(:reactivate!).with("tok").and_return(true)
 
       expect { expect(call.status).to eq(:api_failure) }.to output(/\[BookingService\] 登録失敗/).to_stderr
     end
 
     it "確認自体が失敗したら :api_failure（曖昧なら失敗側へ倒す）" do
       allow(calendar_client).to receive(:get_event).and_raise(StandardError)
-      expect(TicketStore).to receive(:reactivate!).with("tok")
+      expect(TicketStore).to receive(:reactivate!).with("tok").and_return(true)
 
       result = nil
       expect { result = call }.to output(/登録結果の確認失敗: StandardError/).to_stderr
@@ -158,7 +160,7 @@ RSpec.describe BookingService do
     # 冪等キー由来の ID は、取り消して削除した予定の ID とも衝突する（削除した ID は再利用できない）。
     # 予定が無いのに成功を返さず、キーの衝突として呼び出し側へ返す。
     allow(calendar_client).to receive(:create_event).and_raise(GoogleCalendarClient::Conflict)
-    expect(TicketStore).to receive(:reactivate!).with("tok")
+    expect(TicketStore).to receive(:reactivate!).with("tok").and_return(true)
 
     result = service.call(token: "tok", event: event, ticket_attrs: ticket_attrs, event_id: "sukesan-external-id")
     expect(result.status).to eq(:idempotency_conflict)
@@ -192,7 +194,7 @@ RSpec.describe BookingService do
 
     it "予定が無ければ（404）従来どおり :api_failure" do
       allow(calendar_client).to receive(:get_event).and_return(nil)
-      expect(TicketStore).to receive(:reactivate!).with("tok")
+      expect(TicketStore).to receive(:reactivate!).with("tok").and_return(true)
 
       result = nil
       expect { result = call }.to output(/\[BookingService\] 登録失敗/).to_stderr
@@ -204,7 +206,7 @@ RSpec.describe BookingService do
       allow(calendar_client).to receive(:get_event)
         .and_return(created_response.merge("start" => { "dateTime" => "2026-06-22T14:00:00+09:00" },
                                            "end" => { "dateTime" => "2026-06-22T14:30:00+09:00" }))
-      expect(TicketStore).to receive(:reactivate!).with("tok")
+      expect(TicketStore).to receive(:reactivate!).with("tok").and_return(true)
 
       result = nil
       expect { result = service.call(token: "tok", event: event, ticket_attrs: ticket_attrs, event_id: "ev-x") }
@@ -230,21 +232,21 @@ RSpec.describe BookingService do
       allow(calendar_client).to receive(:get_event)
         .and_return("id" => "sukesanev1", "status" => "confirmed",
                     "start" => { "date" => "2026-06-22" }, "end" => { "date" => "2026-06-23" })
-      expect(TicketStore).to receive(:reactivate!).with("tok")
+      expect(TicketStore).to receive(:reactivate!).with("tok").and_return(true)
 
       expect { expect(call.status).to eq(:api_failure) }.to output.to_stderr
     end
 
     it "削除済み（status: cancelled）の予定は作成成功とみなさない" do
       allow(calendar_client).to receive(:get_event).and_return("id" => "sukesanev1", "status" => "cancelled")
-      expect(TicketStore).to receive(:reactivate!).with("tok")
+      expect(TicketStore).to receive(:reactivate!).with("tok").and_return(true)
 
       expect { expect(call.status).to eq(:api_failure) }.to output.to_stderr
     end
 
     it "存在確認自体が失敗したら :api_failure（曖昧なら失敗側へ倒す）" do
       allow(calendar_client).to receive(:get_event).and_raise(StandardError)
-      expect(TicketStore).to receive(:reactivate!).with("tok")
+      expect(TicketStore).to receive(:reactivate!).with("tok").and_return(true)
 
       result = nil
       expect { result = call }.to output(/登録結果の確認失敗: StandardError/).to_stderr
@@ -269,6 +271,8 @@ RSpec.describe BookingService do
 
   it "チケットが既に使用済みなら :ticket_used（登録しない）" do
     allow(TicketStore).to receive(:use!).and_return(false)
+    allow(TicketStore.backend).to receive(:find)
+      .with("tok", now: anything, strict: true).and_return({ "token" => "tok", "status" => "used" })
     expect(calendar_client).not_to receive(:create_event)
 
     expect(call.status).to eq(:ticket_used)
@@ -276,7 +280,7 @@ RSpec.describe BookingService do
 
   it "Google 登録が失敗したら token を有効へ戻し :api_failure を返す（例外クラスをログに残す）" do
     allow(calendar_client).to receive(:create_event).and_raise(StandardError)
-    expect(TicketStore).to receive(:reactivate!).with("tok")
+    expect(TicketStore).to receive(:reactivate!).with("tok").and_return(true)
 
     result = nil
     expect { result = call }.to output(/\[BookingService\] 登録失敗: StandardError/).to_stderr

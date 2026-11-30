@@ -40,7 +40,7 @@ module ApiSerializers
       "requester" => ticket["requester"],
       "title" => ticket["title"],
       "slot" => api_ticket_slot(ticket),
-      "used_at" => ticket["used_at"],
+      "used_at" => status == "unconfirmed" ? nil : ticket["used_at"],
       "holds" => status == "held" ? api_hold_slots(ticket["holds"]) : nil
     }
   end
@@ -60,7 +60,7 @@ module ApiSerializers
   # チケットに確定している枠。予約・決定の済んでいないチケット（未使用・仮押さえ中など）は null。
   # キーは API 全体で共通の starts_at / ends_at（リクエストの slot と同形）。
   def api_ticket_slot(ticket)
-    return nil if ticket["slot_start"].nil?
+    return nil if ticket["slot_start"].nil? || TicketStatus.calendar_unconfirmed?(ticket)
 
     { "starts_at" => ticket["slot_start"], "ends_at" => ticket["slot_end"] }
   end

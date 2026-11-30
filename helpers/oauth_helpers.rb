@@ -65,9 +65,55 @@ module OAuthHelpers
     load_oauth_token(:google, OAuthClients.google)
   end
 
-  # 連携時に保存した管理者（主催者）のメールアドレス。未保存なら nil。
-  def google_admin_email
-    (TokenStore.load || {})["admin_email"]
+  # 予約・連携の変更は BOOKING_LOCK → Google のトークンロックの順に取得する。
+  def change_google_connection(&)
+    BOOKING_LOCK.synchronize { TokenStore.with_lock(:google, &) }
+  end
+
+  # 日程調整の受付開始前から保存されている連携にも、一度だけ識別子を割り当てる。
+  # 再連携で識別子が変わるため、同じメールアドレスでも旧依頼から新しい連携先には送れない。
+  def scheduling_google_connection
+    saved_google_connection&.values_at("scheduling_connection_id", "admin_email")
+  rescue StandardError => e
+    warn "[oauth] 日程調整の Google 連携情報を読み込めません: #{e.class}"
+    [:unavailable, nil]
+  end
+
+  # access、連携 ID、主催者メールは同じ保存内容から取る。refresh 待ちの間に再連携したら取り直しを促す。
+  def booking_google_connection
+    saved = saved_google_connection
+    return [nil, nil] unless saved
+
+    connection_id = saved.fetch("scheduling_connection_id")
+    reload = lambda do |provider|
+      current = TokenStore.load!(provider)
+      current if current && current["scheduling_connection_id"] == connection_id
+    end
+    access = access_from_saved_token(:google, OAuthClients.google, saved, reload: reload)
+    [access, connection_id, saved["admin_email"]]
+  rescue StandardError => e
+    warn "[oauth] 予約の Google 連携情報を読み込めません: #{e.class}"
+    [nil, nil]
+  end
+
+  # Google 連携の変更と同じ予約ロックを取った後、実際に使う接続を再確認する。
+  def booking_google_connection_current?(connection_id)
+    !connection_id.to_s.empty? && TokenStore.load!(:google)&.fetch("scheduling_connection_id", nil) == connection_id
+  rescue StandardError => e
+    warn "[oauth] 予約時に Google 連携を確認できません: #{e.class}"
+    false
+  end
+
+  def saved_google_connection
+    TokenStore.with_lock(:google) do
+      saved = TokenStore.load!(:google)
+      next unless saved
+      next saved unless saved["scheduling_connection_id"].to_s.empty?
+
+      updated = saved.merge("scheduling_connection_id" => SecureRandom.uuid)
+      TokenStore.save(updated, :google)
+      updated
+    end
   end
 
   # userinfo エンドポイントから連携アカウントのメールアドレスを取得する（userinfo.email スコープが必要）。
@@ -94,13 +140,16 @@ module OAuthHelpers
   # refresh 失敗（invalid_grant＝連携取り消し・API 障害・通信エラー等）は 500 にせず nil（未連携扱い）を
   # 返す。一時障害と恒久失効を区別できないため保存トークンは消さない（恒久失効は再連携で復旧する）。
   def load_oauth_token(provider, client)
-    hash = TokenStore.load(provider)
+    access_from_saved_token(provider, client, TokenStore.load(provider))
+  end
+
+  def access_from_saved_token(provider, client, hash, reload: TokenStore.method(:load))
     return nil if hash.nil?
 
     token = OAuth2::AccessToken.from_hash(client, hash)
     return token unless token.expired? && token.refresh_token
 
-    refresh_oauth_token(provider, client)
+    refresh_oauth_token(provider, client, reload: reload)
   rescue OAuth2::Error, Faraday::Error => e
     warn "[oauth] トークン更新失敗 (provider=#{provider}): #{e.class}（未連携として扱います）"
     nil
@@ -109,9 +158,9 @@ module OAuthHelpers
   # プロバイダ別ロック内で再読込→再判定→refresh→save を行い、並行 refresh や保存競合を防ぐ
   # （ダブルチェックロック）。保存は文字列キーに揃えてマージし、トークン項目だけ更新して
   # 追加キー（admin_email 等）を保つ。
-  def refresh_oauth_token(provider, client)
+  def refresh_oauth_token(provider, client, reload:)
     TokenStore.with_lock(provider) do
-      hash = TokenStore.load(provider)
+      hash = reload.call(provider)
       next nil if hash.nil?
 
       token = OAuth2::AccessToken.from_hash(client, hash)

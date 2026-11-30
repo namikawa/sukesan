@@ -91,4 +91,75 @@ RSpec.describe SchedulingAvailabilitySearch do
       expect(starts).to include("11:30", "13:00")
     end
   end
+
+  context "委任条件を設定した場合" do
+    let(:settings) do
+      super().merge(
+        "lunch_start" => "12:00", "lunch_end" => "13:00",
+        "scheduling_policy" => { "protect_lunch" => false, "prefer_morning" => true, "leave_terms" => ["Ｒ．Ｄ．Ｏ"] }
+      )
+    end
+
+    it "正午までに終了する枠を日をまたいで優先し、昼休憩の枠も残す" do
+      slots = search_dates(end_date: date + 1).slots
+      expect(slots.take(12).map { |slot| slot.starts_at.to_date }.uniq).to eq([date, date + 1])
+      expect(slots.take(12).last.ends_at).to eq(Time.local(2026, 6, 23, 12))
+      expect(slots.fetch(12).starts_at).to eq(Time.local(2026, 6, 22, 12))
+      expect(slots.fetch(12).lunch).to be(true)
+    end
+
+    it "追加の英字語を全角半角・大小文字をそろえて単語単位で照合する" do
+      events.push(
+        all_day("【r.d.o】"),
+        all_day("AR.D.O", starts_at: date + 1, ends_at: date + 2),
+        all_day("Ｒ．Ｄ．Ｏ申請期限", starts_at: date + 2, ends_at: date + 3),
+        all_day("【rx dx o】", starts_at: date + 3, ends_at: date + 4)
+      )
+      dates = search_dates(end_date: date + 3).slots.map { |slot| slot.starts_at.to_date }.uniq
+
+      expect(dates).to eq([date + 1, date + 2, date + 3])
+    end
+  end
+
+  describe "#search_allowed" do
+    def search_allowed(**constraints)
+      search.search_allowed(
+        start_date: date, end_date: date + 60, duration_minutes: 30, now: Time.local(2026, 6, 22, 8), **constraints
+      )
+    end
+
+    it "離れた日にも検索を広げ、選択された開始日時だけを候補にする" do
+      early = Time.local(2026, 6, 22, 10)
+      late = Time.local(2026, 7, 6, 11)
+      events << all_day("有休")
+      result = search_allowed(allowed_starts: [late.getutc, early, Time.local(2026, 6, 19, 11)])
+
+      expect(result.slots.map(&:starts_at)).to eq([late])
+      expect(result.unsearched_start_date).to be_nil
+      expect(calendar).to have_received(:list_events).twice
+    end
+
+    it "どれか一つの許容時間帯に全体が収まる枠だけを候補にする" do
+      morning = Time.local(2026, 6, 22, 9)
+      late = Time.local(2026, 7, 6, 14)
+      result = search_allowed(allowed_windows: [
+                                [late, late + (30 * 60)], [morning + (15 * 60), morning + (60 * 60)],
+                                [morning + (105 * 60), morning + (120 * 60)],
+                                [morning + (120 * 60), morning + (135 * 60)]
+                              ])
+
+      expect(result.slots.map(&:starts_at)).to eq([morning + (30 * 60), late])
+      expect(result.unsearched_start_date).to be_nil
+    end
+
+    it "許可された日を 5 営業日まで調べ、6 日目を未検索とする" do
+      selected_days = [date, date + 2, date + 7, date + 9, date + 14, date + 15, date + 21]
+      starts = selected_days.map { |day| Time.local(day.year, day.month, day.day, 10) }
+      result = search_allowed(allowed_starts: starts)
+
+      expect(result.slots.map(&:starts_at)).to eq(starts.take(5))
+      expect(result.unsearched_start_date).to eq(selected_days.fetch(5))
+      expect(result.unsearched_end_date).to eq(selected_days.last)
+    end
+  end
 end

@@ -32,7 +32,7 @@ module ApiHelpers
 
   # チケット一覧の status クエリで指定できる値（TicketStore.status の派生値）。
   # 破損・改ざんを表す "invalid" は絞り込みの対象にしない。
-  API_TICKET_STATUSES = %w[active held used revoked cancelled expired].freeze
+  API_TICKET_STATUSES = %w[active held used revoked cancelled expired unconfirmed].freeze
 
   # 書き込み系リクエストボディの上限（バイト）。想定最大の入力（attendees 50 件等）にも十分な余裕を
   # 持たせつつ、誤送信・暴走による巨大ボディの読み込みを防ぐ（DoS・メモリ消費対策）。
@@ -154,7 +154,31 @@ module ApiHelpers
   # 同じ Idempotency-Key で登録済みの予約（used のチケット）を探す。対象は一覧と同じ直近 30 日分で、
   # 見つかった場合は新規作成せずリプレイ応答を返す（AI エージェントのリトライによる二重登録を防ぐ）。
   def find_booking_by_idempotency_key(key)
-    TicketStore.all.find { |ticket| ticket["idempotency_key"] == key && TicketStore.status(ticket) == "used" }
+    TicketStore.all(strict: true).find do |ticket|
+      ticket["idempotency_key"] == key && ticket["status"] == "used"
+    end
+  rescue StandardError => e
+    warn "[api] Idempotency-Key の確認失敗: #{e.class}"
+    api_calendar_operation_unconfirmed!
+  end
+
+  def api_calendar_operation_unconfirmed!
+    api_error!(503, "calendar_operation_unconfirmed",
+               "カレンダー操作の結果を確認できません。元の Google カレンダーで予定を確認してください。")
+  end
+
+  def api_booking_google_connection!
+    access, connection_id, admin_email = booking_google_connection
+    [api_google_token!(access), connection_id, admin_email]
+  end
+
+  def api_replay_booking!(ticket)
+    api_calendar_operation_unconfirmed! if TicketStatus.calendar_unconfirmed?(ticket)
+    halt 200, api_json(api_booking(ticket, id: audit_ticket_id(ticket["token"])))
+  end
+
+  def api_calendar_connection_changed!
+    api_error!(503, "calendar_read_unavailable", "Google 連携を確認できません。もう一度お試しください。")
   end
 
   # 仮押さえ系エンドポイントの対象チケットを短縮 ID から引く。ID 不明は 404（body は not_found ハンドラが
@@ -163,6 +187,7 @@ module ApiHelpers
   def api_held_ticket!(id)
     ticket = find_ticket_by_api_id(id)
     halt 404 if ticket.nil?
+    api_calendar_operation_unconfirmed! if TicketStatus.calendar_unconfirmed?(ticket)
     api_error!(409, "invalid_state", "このチケットは仮押さえ中ではありません。") unless TicketStore.held?(ticket)
 
     ticket
@@ -170,23 +195,10 @@ module ApiHelpers
 
   # 保存済みの Google トークンを使う（refresh 失敗・未連携は nil）。使えない場合は未連携として 503 で中断する。
   # 状態を変える API はチケットの発行・遷移よりも先にこれを呼び、予定を作れない状態で状態だけ進めないようにする。
-  def api_google_token!
-    google_access = google_token
+  def api_google_token!(google_access = google_token)
     api_error!(503, "provider_not_connected", "Google カレンダーが連携されていません。") if google_access.nil?
 
     google_access
-  end
-
-  # 取消した予約の予定を Google から削除し、削除できたか（404/410＝既に無い場合も true）を返す。
-  # 失敗しても例外を伝播させず false を返す: チケットは cancelled のまま維持し（取消の意思を優先する）、
-  # 残った予定は管理者が手動で削除できるようにする（呼び出し側が結果を応答・通知に載せる）。
-  # notify_attendees: true なら Google から参加者へキャンセル通知を送る（呼び出し側のオプトイン）。
-  def delete_booking_event(google_access, event_id, notify_attendees:)
-    GoogleCalendarClient.new(google_access)
-                        .delete_event(event_id, send_updates: notify_attendees ? "all" : "none")
-  rescue StandardError => e
-    warn "[api] 予約イベントの削除失敗: #{e.class}"
-    false
   end
 
   # 必須の日付クエリ（YYYY-MM-DD）を Date へ変換する。欠落・不正形式は 400 invalid_params で中断する。

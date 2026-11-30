@@ -34,6 +34,7 @@ RSpec.describe "他システム向け API /api/v1/tickets" do
     token = TicketStore.create(now: at)
     TicketStore.hold!(token, now: at, attrs: {
                         "requester" => "佐藤", "title" => "面談", "holder_key" => "holder-key-1",
+                        "calendar_connection_id" => "hold-account",
                         "holds" => [
                           { "event_id" => "sukesan-evt-2", "slot_start" => "2026-08-06T14:00:00+09:00",
                             "slot_end" => "2026-08-06T14:30:00+09:00" },
@@ -317,7 +318,8 @@ RSpec.describe "他システム向け API /api/v1/tickets" do
     end
 
     it "仮押さえ中は残った [仮ブロック] イベントも削除する（kill switch）" do
-      allow(TokenStore).to receive(:load).and_return({ "access_token" => "fake", "expires_at" => 4_102_444_800 })
+      TokenStore.save("access_token" => "fake", "expires_at" => 4_102_444_800,
+                      "scheduling_connection_id" => "hold-account")
       stub_request(:delete, %r{googleapis\.com/calendar/v3/calendars/primary/events/}).to_return(status: 204, body: "")
       token = create_held_ticket
 
@@ -342,7 +344,8 @@ RSpec.describe "他システム向け API /api/v1/tickets" do
     end
 
     it "仮押さえ中のまま期限切れでも無効化でき、残った [仮ブロック] イベントを削除する" do
-      allow(TokenStore).to receive(:load).and_return({ "access_token" => "fake", "expires_at" => 4_102_444_800 })
+      TokenStore.save("access_token" => "fake", "expires_at" => 4_102_444_800,
+                      "scheduling_connection_id" => "hold-account")
       stub_request(:delete, %r{googleapis\.com/calendar/v3/calendars/primary/events/}).to_return(status: 204, body: "")
       token = create_held_ticket(at: Time.now - (8 * 86_400)) # held_at から 7 日超
       expect(TicketStore.status(TicketStore.find(token))).to eq("expired")

@@ -119,6 +119,85 @@ RSpec.describe "ワンタイム URL" do
     end
   end
 
+  describe "秘書の予約結果 GET /tickets" do
+    before { login_admin! }
+
+    def create_scheduling_booking(title:, attempted_at:)
+      token = SecureRandom.hex(32)
+      TicketStore.create_scheduling!(token, attrs: {}, now: attempted_at - 3600)
+      attrs = {
+        "status" => "scheduling_pending", "event_id" => "fake-event-id", "title" => title,
+        "slot_start" => "2026-12-02T10:00:00+09:00", "slot_end" => "2026-12-02T10:30:00+09:00"
+      }
+      TicketStore.update_scheduling!(token, from: "scheduling_query", attrs: attrs, now: attempted_at)
+      confirmed = { "status" => "used" }
+      TicketStore.update_scheduling!(token, from: "scheduling_pending", attrs: confirmed, now: attempted_at)
+      token
+    end
+
+    it "秘書の予約は試行から30日後を結果照会期限とし、旧チケットは通常の有効期限を表示する" do
+      attempted_at = Time.now - 3600
+      create_scheduling_booking(title: "予約した打ち合わせ", attempted_at: attempted_at)
+      TicketStore.create(now: attempted_at, ttl_hours: 72)
+
+      get "/tickets"
+
+      result_expires = (attempted_at + (30 * 86_400)).strftime("%Y-%m-%d %H:%M")
+      ticket_expires = (attempted_at + (72 * 3600)).strftime("%Y-%m-%d %H:%M")
+      expect(last_response.body).to include("結果照会期限 #{result_expires}", ticket_expires)
+    end
+
+    it "削除を確認できていない取消済みの予約にだけ元のカレンダーの確認を表示する" do
+      token = create_scheduling_booking(title: "取り消す打ち合わせ", attempted_at: Time.now - 3600)
+      TicketStore.cancel_booking!(token)
+      notice = "Google の予定削除は未確認です。元の Google カレンダーで予定を確認してください。"
+
+      get "/tickets"
+      expect(last_response.body).to include("取り消す打ち合わせ", notice)
+
+      TicketStore.record_scheduling_deletion(token)
+      get "/tickets"
+      expect(last_response.body).to include("取り消す打ち合わせ")
+      expect(last_response.body).not_to include(notice)
+    end
+  end
+
+  it "結果未確認の通常予約と仮押さえには照合情報を表示する" do
+    booking_token = TicketStore.create
+    held_token = TicketStore.create
+    confirming_token = TicketStore.create
+    TicketStore.use!(booking_token, attrs: {
+                       "calendar_operation_id" => "booking-operation", "requester" => "山田", "title" => "打ち合わせ",
+                       "slot_start" => "2026-12-02T10:00:00+09:00", "slot_end" => "2026-12-02T10:30:00+09:00"
+                     })
+    TicketStore.hold!(held_token, attrs: {
+                        "calendar_operation_id" => "hold-operation", "requester" => "佐藤", "title" => "候補調整",
+                        "holds" => [
+                          { "slot_start" => "2026-12-02T14:00:00+09:00", "slot_end" => "2026-12-02T14:30:00+09:00" }
+                        ]
+                      })
+    choices = %w[16 17].map do |hour|
+      { "slot_start" => "2026-12-02T#{hour}:00:00+09:00", "slot_end" => "2026-12-02T#{hour}:30:00+09:00" }
+    end
+    TicketStore.hold!(confirming_token, attrs: { "requester" => "鈴木", "title" => "商談", "holds" => choices })
+    selected_start = choices.first.fetch("slot_start")
+    pending_confirmation = { "calendar_operation_id" => "confirm-operation" }
+    TicketStore.confirm_hold!(confirming_token, slot_start: selected_start, attrs: pending_confirmation)
+
+    get "/tickets"
+    expect(last_response.body).not_to include("打ち合わせ", "候補調整", "商談")
+
+    login_admin!
+    get "/tickets"
+
+    body = last_response.body
+    expect(body).to include("山田 /「打ち合わせ」", "2026-12-02 10:00〜10:30", "佐藤 /「候補調整」", "2026-12-02 14:00〜14:30")
+    expect(body).to include("鈴木 /「商談」", "2026-12-02 16:00〜16:30", "2026-12-02 17:00〜17:30")
+    expect(body.scan("元の Google カレンダーで予定を確認してください。").size).to eq(3)
+    expect(body.scan("結果未確認").size).to eq(3)
+    expect(body).not_to include("使用済み", "仮押さえ中", "/tickets/revoke")
+  end
+
   describe "アクセス GET /t/:token" do
     it "有効なトークンなら調整画面（検索フォーム）を表示する" do
       token = TicketStore.create
@@ -222,6 +301,7 @@ RSpec.describe "ワンタイム URL" do
     token = TicketStore.create(now: at)
     TicketStore.hold!(token, now: at, attrs: {
                         "requester" => "山田", "title" => "打合せ", "holder_key" => "k",
+                        "calendar_connection_id" => "hold-account",
                         "holds" => [
                           { "event_id" => "sukesanaaa", "slot_start" => "2026-07-10T10:00:00+09:00",
                             "slot_end" => "2026-07-10T10:30:00+09:00" },
@@ -236,8 +316,8 @@ RSpec.describe "ワンタイム URL" do
     let(:held_token) { create_held_ticket }
 
     before do
-      allow(TokenStore).to receive(:load)
-        .and_return({ "access_token" => "fake", "expires_at" => 4_102_444_800 })
+      TokenStore.save("access_token" => "fake", "expires_at" => 4_102_444_800,
+                      "scheduling_connection_id" => "hold-account")
       stub_request(:delete, %r{googleapis\.com/calendar/v3/calendars/primary/events/})
         .to_return(status: 204, body: "")
     end
@@ -278,6 +358,8 @@ RSpec.describe "ワンタイム URL" do
     let(:expired_held_token) { create_held_ticket(at: Time.now - (8 * 86_400)) } # held_at から 7 日超
 
     before do
+      TokenStore.save("access_token" => "fake", "expires_at" => 4_102_444_800,
+                      "scheduling_connection_id" => "hold-account")
       stub_request(:delete, %r{googleapis\.com/calendar/v3/calendars/primary/events/})
         .to_return(status: 204, body: "")
     end

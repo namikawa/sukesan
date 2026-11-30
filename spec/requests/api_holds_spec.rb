@@ -17,7 +17,7 @@ RSpec.describe "他システム向け API /api/v1/holds" do
   let(:valid_body) { { "slots" => [slot1, slot2], "requester" => "山田", "title" => "打合せ" } }
 
   before do
-    allow(TokenStore).to receive(:load).and_return(token_hash)
+    TokenStore.save(token_hash)
     allow(SettingsStore).to receive(:load).and_return(settings)
     stub_request(:get, events_url).to_return(status: 200, body: { "items" => [] }.to_json, headers: json_headers)
     stub_request(:post, events_url).to_return(status: 200, body: "{}", headers: json_headers)
@@ -41,6 +41,18 @@ RSpec.describe "他システム向け API /api/v1/holds" do
   def create_hold!(body = valid_body)
     post_hold(body)
     JSON.parse(last_response.body).fetch("id")
+  end
+
+  # 更新前の仮押さえは calendar_connection_id を持たない。
+  def create_legacy_hold
+    token = TicketStore.create
+    holds = [slot1, slot2].map.with_index(1) do |slot, index|
+      { "event_id" => "legacy-hold-#{index}", "slot_start" => slot["starts_at"], "slot_end" => slot["ends_at"] }
+    end
+    TicketStore.hold!(token, attrs: {
+                        "requester" => "山田", "title" => "打合せ", "holder_key" => "legacy-holder", "holds" => holds
+                      })
+    api_id(token)
   end
 
   def stored_ticket
@@ -230,7 +242,7 @@ RSpec.describe "他システム向け API /api/v1/holds" do
       end
 
       it "未連携なら 503（provider_not_connected）で、チケットを発行しない" do
-        allow(TokenStore).to receive(:load).and_return(nil)
+        TokenStore.clear
         post_hold
 
         expect(last_response.status).to eq(503)
@@ -300,6 +312,33 @@ RSpec.describe "他システム向け API /api/v1/holds" do
       expect(TicketStore.status(ticket)).to eq("used")
       expect(ticket["slot_start"]).to eq(slot2["starts_at"])
       expect(ticket["event_id"]).to match(/\Asukesan[0-9a-f]{40}\z/)
+    end
+
+    it "再連携してから決定を依頼すると現在のカレンダーで予定を操作しない" do
+      id = create_hold!
+      TokenStore.save(token_hash.merge("access_token" => "another-account", "scheduling_connection_id" => "another-id"))
+
+      post_confirm(id)
+
+      expect(last_response.status).to eq(409)
+      expect(error_code).to eq("calendar_connection_mismatch")
+      expect(TicketStore.status(stored_ticket)).to eq("held")
+      expect(a_request(:get, event_url)).not_to have_been_made
+      expect(a_request(:patch, event_url)).not_to have_been_made
+      expect(a_request(:delete, event_url)).not_to have_been_made
+    end
+
+    it "連携 ID のない旧形式の仮押さえは、決定せず held のまま残す" do
+      id = create_legacy_hold
+
+      post_confirm(id)
+
+      expect(last_response.status).to eq(409)
+      expect(error_code).to eq("calendar_connection_mismatch")
+      expect(TicketStore.status(stored_ticket)).to eq("held")
+      expect(a_request(:get, event_url)).not_to have_been_made
+      expect(a_request(:patch, event_url)).not_to have_been_made
+      expect(a_request(:delete, event_url)).not_to have_been_made
     end
 
     it "決定イベントは [仮ブロック] を外して更新し、他の候補は削除する" do
@@ -421,7 +460,7 @@ RSpec.describe "他システム向け API /api/v1/holds" do
 
     it "未連携なら 503 で、仮押さえは held のまま" do
       id = create_hold!
-      allow(TokenStore).to receive(:load).and_return(nil)
+      TokenStore.clear
       post_confirm(id)
 
       expect(last_response.status).to eq(503)
@@ -557,6 +596,18 @@ RSpec.describe "他システム向け API /api/v1/holds" do
       expect(JSON.parse(last_response.body)).to eq("id" => id, "status" => "cancelled", "failed_deletes" => 0)
       expect(a_request(:delete, event_url)).to have_been_made.times(2)
       expect(TicketStore.status(stored_ticket)).to eq("cancelled")
+    end
+
+    it "連携 ID のない旧形式の仮押さえは、取りやめて全候補を削除未確認として返す" do
+      id = create_legacy_hold
+      hold_count = stored_ticket.fetch("holds").size
+
+      post_cancel(id)
+
+      expect(last_response.status).to eq(200)
+      expect(JSON.parse(last_response.body)).to eq("id" => id, "status" => "cancelled", "failed_deletes" => hold_count)
+      expect(TicketStore.status(stored_ticket)).to eq("cancelled")
+      expect(a_request(:delete, event_url)).not_to have_been_made
     end
 
     it "削除できなかった件数を failed_deletes で返す（取りやめ自体は成立する）" do

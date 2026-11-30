@@ -18,6 +18,7 @@ RSpec.describe HoldService do
   before do
     allow(lock).to receive(:synchronize).and_yield
     allow(availability).to receive(:slot_available?).and_return(true)
+    allow(TicketStore).to receive(:confirm_calendar_operation!).and_return(true)
   end
 
   def hold(**)
@@ -96,7 +97,7 @@ RSpec.describe HoldService do
           saved_ids = attrs["holds"].map { |h| h["event_id"] }
           true
         end
-        allow(TicketStore).to receive(:reactivate!)
+        allow(TicketStore).to receive(:reactivate!).and_return(true)
         requested = []
         allow(calendar_client).to receive(:create_event) do |_event, id:, **|
           requested << id
@@ -120,7 +121,7 @@ RSpec.describe HoldService do
 
     it "409（同じ ID の予定が既にある）は失敗として巻き戻す（:api_failure・削除・reactivate）" do
       allow(TicketStore).to receive(:hold!).and_return(true)
-      allow(TicketStore).to receive(:reactivate!)
+      allow(TicketStore).to receive(:reactivate!).and_return(true)
       allow(calendar_client).to receive(:create_event).and_raise(GoogleCalendarClient::Conflict)
       deleted = []
       allow(calendar_client).to receive(:delete_event) { |id| deleted << id }

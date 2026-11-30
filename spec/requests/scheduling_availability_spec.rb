@@ -14,6 +14,7 @@ RSpec.describe "日程調整用 API /api/v1/scheduling/availability" do
   before do
     allow(SettingsStore).to receive(:load).and_return(settings)
     allow(TokenStore).to receive(:load).with(:google).and_return(token_hash)
+    allow(TokenStore).to receive(:load!).with(:google).and_return(token_hash)
   end
 
   def get_availability(overrides = {})
@@ -113,6 +114,7 @@ RSpec.describe "日程調整用 API /api/v1/scheduling/availability" do
 
   it "未連携の場合は未確認の空きを返さない" do
     allow(TokenStore).to receive(:load).with(:google).and_return(nil)
+    allow(TokenStore).to receive(:load!).with(:google).and_return(nil)
 
     get_availability
 

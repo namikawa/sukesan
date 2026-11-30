@@ -93,20 +93,22 @@ module HoldHelpers
 
   # 仮押さえ操作で使う Google トークン。使えない（未連携・refresh 失敗）場合は元画面へ警告付きで戻す。
   # 登録（/schedule）・仮押さえ作成（/hold）は同じ状況でも案内文言が異なるため、ここでは束ねない。
-  def hold_google_token!(token)
-    google_access = google_token
+  def hold_google_connection!(token)
+    google_access, connection_id, admin_email = booking_google_connection
     redirect_with_alert!(token, "現在カレンダーとの連携に問題があるため操作できません。管理者にお問い合わせください。") if google_access.nil?
 
-    google_access
+    [google_access, connection_id, admin_email]
   end
 
   # 仮押さえサービスを、管理者の Google カレンダーに接続して組み立てる。
-  def hold_service(google_access)
+  def hold_service(google_access, connection_id:)
     HoldService.new(
       lock: BOOKING_LOCK,
-      availability: availability_search(SettingsStore.load, google_access),
+      availability: availability_search(SettingsStore.load, google_access, connection_id: connection_id),
       calendar_client: GoogleCalendarClient.new(google_access),
-      event_id_key: EVENT_ID_KEY
+      event_id_key: EVENT_ID_KEY,
+      connection_id: connection_id,
+      connection_valid: -> { booking_google_connection_current?(connection_id) }
     )
   end
 
@@ -115,6 +117,7 @@ module HoldHelpers
     notes = +""
     notes << " ※カレンダーの件名更新に失敗しました（[仮ブロック] のままになっています）。" if result.patch_failed
     notes << " ※#{result.failed_deletes} 件の仮押さえイベントを削除できませんでした。" if result.failed_deletes.to_i.positive?
+    notes << " 元の Google カレンダーで予定を確認してください。" if result.calendar_mismatch
     notes
   end
 
@@ -122,18 +125,19 @@ module HoldHelpers
   def revoke_ticket_and_holds(token)
     BOOKING_LOCK.synchronize do
       previous = TicketStore.revoke(token)
-      failed = previous.is_a?(Hash) ? delete_hold_events(Array(previous["holds"])) : 0
+      failed = previous.is_a?(Hash) ? delete_hold_events(previous) : 0
       [previous, failed]
     end
   end
 
   # チケットに残っていた仮押さえイベントを削除する（管理者の無効化＝kill switch 用）。
   # 削除できなかった件数を返す（連携トークンが使えない場合は全件失敗扱い）。
-  def delete_hold_events(holds)
+  def delete_hold_events(ticket)
+    holds = Array(ticket["holds"])
     return 0 if holds.empty?
 
-    google_access = google_token
-    return holds.size if google_access.nil?
+    google_access, connection_id = booking_google_connection
+    return holds.size if google_access.nil? || ticket["calendar_connection_id"] != connection_id
 
     client = GoogleCalendarClient.new(google_access)
     holds.count do |hold|

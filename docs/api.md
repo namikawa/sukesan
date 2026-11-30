@@ -4,13 +4,14 @@
 
 ## 概要
 
-この API でできることは 5 つです。
+この API でできることは次のとおりです。
 
 - 空き候補の検索（管理者カレンダーの空き時間を、営業時間・曜日・祝日・昼休憩の設定に従って算出する）
 - 予定の直接登録と取消（相手との調整が済んだ枠を管理者カレンダーへ登録する／登録した予定を取り消す）
 - 仮押さえ（複数候補を `[仮ブロック]` として確保し、あとで 1 件に決定する）
 - ワンタイム URL（チケット）の発行と無効化（依頼者に枠を選んでもらう場合）
 - チケットの参照（発行済み URL・予約・仮押さえの状態確認）
+- 日程調整専用キーによる秘書の空き検索・予約・結果照会（所有者が委任した条件に従う）
 
 予約・仮押さえ・ワンタイム URL はすべて内部的に同じ「チケット」で表現されます。API 経由で登録した予約も管理画面 `/tickets` に並び、無効化・取消で巻き戻せます。
 
@@ -20,7 +21,7 @@
 
 ## 有効化と接続
 
-- `/settings` で用途に合ったキーを発行すると、そのキーに対応するAPIが有効になります。通常のAPIには参照・書き込みキーを、秘書の空き検索には日程調整専用キーを使います。
+- `/settings` で用途に合ったキーを発行すると、そのキーに対応する API が有効になります。通常の API には参照・書き込みキーを、秘書の日程調整には日程調整専用キーを使います。MCP クライアントから利用する場合は [ローカル MCP のセットアップ](mcp-setup.md) を参照してください。
 - SUKESAN は直接接続してきた相手の `REMOTE_ADDR` を確認します。loopback（`127.0.0.1` / `::1`）以外は 403 `forbidden` になります。`X-Forwarded-For` はこの判定に使いません。
 - 同じマシンのリバースプロキシが loopback に転送すると、外部からのリクエストでも SUKESAN にはプロキシの loopback アドレスが見えます。Web 画面を公開する場合は、公開側で `/api/` 配下を転送対象から除外し、API クライアントにはローカル専用の接続先を設定してください。
 
@@ -34,14 +35,14 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 
 ### キーの発行と失効
 
-通常のAPIキーは管理画面 `/settings` で発行します。日程調整専用キーも同じ画面で個別に発行・失効できます。専用キーで照会できるのは [秘書の空き候補](#get-apiv1schedulingavailability) だけです。
+参照・書き込みキーと日程調整専用キーは、管理画面 `/settings` で個別に発行・失効できます。
 
 | 項目 | 内容 |
 |---|---|
-| システム名（ラベル） | 必須・50 文字以内・`:` を含められない・重複不可。レート制限・監査ログ・冪等キーのスコープ単位になる |
-| 権限（スコープ） | `read` / `write` から選ぶ（既定 `read`） |
+| システム名（ラベル） | 必須・50 文字以内・`:` を含められない・同じ用途内で重複不可。監査ログに記録します。参照・書き込みキーではレート制限と冪等キーの単位にも使います |
+| 権限（スコープ） | 参照・書き込みキーは `read` / `write` から選ぶ（既定 `read`）。日程調整専用キーは日程調整専用の操作に使います |
 | キー本体 | サーバが生成する 64 文字の 16 進文字列 |
-| 登録数 | 最大 20 件 |
+| 登録数 | 参照・書き込みキーと日程調整専用キーでそれぞれ最大 20 件 |
 
 サーバには SHA-256 ダイジェストのみを保存し、キー本体は発行直後の画面で一度だけ表示します（再表示不可）。紛失した場合は削除して再発行してください。`/settings` でキーを削除すると即座に認証不可になります。
 
@@ -53,10 +54,26 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 |---|---|
 | `read` | 参照系（GET）のみ |
 | `write` | 参照系に加えて書き込み系（POST）も可能。`read` を包含する |
+| 日程調整専用 | `/api/v1/scheduling/` の空き検索・結果照会・予約 |
 
-書き込み権限の判定はエンドポイントごとではなく「POST は一律 `write` が必要」という形で課しています。`read` キー（およびスコープ導入前に発行され `scope` を持たないキー。fail-closed で `read` 扱い）で POST すると 403 `insufficient_scope` を返し、監査ログに `api_scope_denied` を記録します。
+通常の API で POST するには `write` キーが必要です。スコープ導入前に発行されたキーは `read` として扱います。日程調整専用 API で POST できるのは `/api/v1/scheduling/bookings` です。操作に必要な権限がない場合は 403 `insufficient_scope` を返し、監査ログに `api_scope_denied` を記録します。
 
 `write` キーは管理者相当の権限を持ちます。詳細は「制約・運用上の注意」を参照してください。
+
+### 日程調整の委任設定
+
+日程調整専用キーによる予約は、`/settings` の「日程調整の委任設定」で許可します。設定はすべての専用キーに適用されます。
+
+| 設定 | 既定値 | 作用 |
+|---|---|---|
+| 秘書による自動確定を許可する | オフ | オンにすると新規予約が可能。空き検索と結果照会はオフでも利用できる |
+| 参加者追加・招待を秘書に任せる | オフ | 依頼者と合意した参加者の追加と招待を許可する |
+| 自動確定を許す所要時間（分） | 空欄（追加制限なし） | 15 分の正の倍数で指定した所要時間だけを自動確定の対象にする |
+| 昼休憩を守る | オン | 昼休憩の警告が付く枠を検索・予約の候補から除く |
+| 午前を優先する | オフ | 正午までに終了する候補を提示・予約の両方で優先する |
+| 終日休暇とみなす追加の表記 | 空欄 | 既定の休暇表記に加え、指定した表記を含む終日予定の日を候補から除く |
+
+自動確定には再起動後も使える固定の暗号鍵が必要です。本番では `TOKEN_ENCRYPTION_KEY` を維持します。開発環境では同変数が未設定の場合、固定の `SESSION_SECRET` から導出できます。
 
 ### チェックの順序
 
@@ -66,10 +83,10 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 2. 接続元が loopback でない → 403 `forbidden`
 3. キーが一致しない → 401 `unauthorized`
 4. 参照・書き込み共通のレート制限を超過 → 429 `rate_limited`
-5. POST かつ `read` キー、または日程調整専用キーで GET 以外 → 403 `insufficient_scope`
+5. 通常の API で `read` キーによる POST、または日程調整専用 API で GET と予約 POST 以外 → 403 `insufficient_scope`
 6. POST の追加レート制限を超過 → 429 `rate_limited`
 7. 各エンドポイントの入力検証 → 400
-8. Google カレンダー未連携 → 503（入力検証の後に判定する）
+8. Google カレンダー未連携 → 503（空き検索など、連携を必要とする操作。日程調整の予約・結果照会は各エンドポイントの応答を参照）
 
 ## 共通仕様
 
@@ -79,7 +96,7 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 - ボディの上限は 64KB（65,536 バイト）です。超過は 400 `invalid_params`。
 - 空のボディは `{}`（すべて既定値）として扱います。トップレベルが配列などオブジェクト以外の場合は 400 `invalid_params`。
 - CSRF トークンは不要です（`/api/` 配下は検証対象外。Cookie・セッションを認証に使わないため CSRF が成立しない）。
-- 冪等キーは `Idempotency-Key` ヘッダで渡します（`POST /api/v1/bookings` のみ有効）。
+- `POST /api/v1/bookings` の冪等キーは `Idempotency-Key` ヘッダで渡します。日程調整専用の予約では検索時に発行された `request_id` を使います。
 
 ### レスポンス
 
@@ -96,7 +113,7 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 
 - 日時は ISO8601、時間帯は `{"starts_at": ..., "ends_at": ...}` のオブジェクトで統一しています。
 - サーバのタイムゾーンは `APP_TIMEZONE`（既定 `Asia/Tokyo`）に固定されています。応答の日時はこのタイムゾーンのオフセット付き（例 `2026-08-04T10:00:00+09:00`）です。ただし保存済みの日時（`created_at` / `used_at` / `slot` / `holds` など）は保存時の表記をそのまま返します。
-- 入力の日時はオフセット付きを推奨します。オフセットを省略すると `APP_TIMEZONE` のローカル時刻として解釈され、`Z`（UTC）表記も受け付けます。時間帯の照合はエポック秒で行うため表記の違いは吸収されますが、後述の `slot_starts_at` だけは文字列の完全一致で照合するため、応答で返った `starts_at` をそのまま送り返してください。
+- 入力の日時にはオフセットまたは `Z`（UTC）を指定できます。日程調整専用の予約ではこの指定が必須です。通常の API で省略すると `APP_TIMEZONE` のローカル時刻として解釈されます。時間帯は同じ瞬間を指す値で照合します。`slot_starts_at` は文字列の完全一致で照合するため、応答で返った `starts_at` をそのまま送り返してください。
 - 日付のみのパラメータ（`date` / `start_date` / `end_date`）は `YYYY-MM-DD` 形式です。
 
 ### チケット識別子
@@ -105,7 +122,10 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 - 短縮 ID から生トークンは復元できません。生トークン（ワンタイム URL）を返すのは次の 2 か所だけです。
   - `POST /api/v1/tickets` の応答（依頼者へ渡すため）
   - `GET /api/v1/tickets/:id` の応答（`write` キーかつ状態が `active` のときのみ）
-- 逆引きの対象は直近 30 日に発行されたチケットに限られます（「制約・運用上の注意」参照）。
+- 短縮 ID で参照・操作できるのは、直近 30 日に発行された通常の一覧対象です。短縮 ID の衝突判定には、結果照会の有効期間内にある日程調整の元の試行（未確認・確定済み・取消済み）も含めます。
+- Firestore で短縮 ID から対象を特定する際は、TTL で削除される前のものを含め、保存中のチケットをすべて読みます。日程調整の結果照会期間はチケット本文の日時で判定し、参照・操作できるかは一覧に使う日時も確認します。
+- 複数が一致した場合は 409 `ambiguous_id`、判定に必要な記録を読み取れない場合は 503 `ticket_lookup_unavailable` で中止します。一致がなく、または一致が 1 件でその記録が一覧の対象外なら 404 `not_found` です。
+- 日程調整専用 API の `request_id` は空き検索で発行される依頼 ID です。結果の照会には、発行時と同じ有効な専用キーを使います。確定した予約を通常の API から参照・取消するときは、結果に含まれる短縮 ID `booking_id` を使います。
 
 ### レート制限
 
@@ -113,7 +133,8 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 |---|---|---|
 | 参照・書き込みキーのリクエスト | 60 回 / 60 秒 | API キーのシステム名（ラベル）ごと |
 | 日程調整専用キーのリクエスト | 60 回 / 60 秒 | 発行した専用キーごと |
-| POST（書き込み系） | 追加で 10 回 / 60 秒 | API キーのシステム名ごと |
+| 参照・書き込みキーの POST | 追加で 10 回 / 60 秒 | API キーのシステム名ごと |
+| 日程調整専用キーの予約 POST | 追加で 10 回 / 60 秒 | 発行した専用キーごと |
 
 - 数え方は 60 秒のスライディングウィンドウです。POST は両方の枠を消費し、GET は書き込み枠を消費しません。
 - IP ではなくキー単位で数えるため、キーを分けると枠も分かれます。
@@ -157,6 +178,37 @@ curl -X POST -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"slot_starts_at": "2026-08-04T10:00:00+09:00"}' "$BASE/api/v1/holds/~a1b2c3d4/confirm"
 ```
 
+日程調整専用キーで空き候補を取得し、依頼者が選んだ時刻を予約する例です。日付と `request_id` は実際の検索条件と応答に合わせてください。
+
+```bash
+BASE=http://127.0.0.1:3000
+SCHEDULING_AUTH="Authorization: Bearer <日程調整専用キー>"
+
+curl -H "$SCHEDULING_AUTH" \
+  "$BASE/api/v1/scheduling/availability?start_date=2027-02-03&end_date=2027-02-03&duration_minutes=30"
+
+curl -X POST -H "$SCHEDULING_AUTH" -H "Content-Type: application/json" \
+  -d '{"request_id": "availability_87d6579d-d4ec-455c-aa97-51e50f8f67b6",
+       "requester_name": "山田様", "title": "打ち合わせ",
+       "selected_starts": ["2027-02-03T10:00:00+09:00"]}' \
+  "$BASE/api/v1/scheduling/bookings"
+
+curl -H "$SCHEDULING_AUTH" \
+  "$BASE/api/v1/scheduling/requests/availability_87d6579d-d4ec-455c-aa97-51e50f8f67b6"
+```
+
+照会で予約が確認できた場合の応答例です。
+
+```json
+{
+  "request_id": "availability_87d6579d-d4ec-455c-aa97-51e50f8f67b6",
+  "status": "confirmed",
+  "booking_id": "~a1b2c3d4",
+  "starts_at": "2027-02-03T10:00:00+09:00",
+  "ends_at": "2027-02-03T10:30:00+09:00"
+}
+```
+
 ## チケットの状態と操作の対応
 
 チケットは次の状態を取ります。`status` は保存値と時刻から導出され、`expires_at` は期限を持つ状態（`active` / `held`）のときだけ値が入ります。
@@ -169,6 +221,7 @@ curl -X POST -H "$AUTH" -H "Content-Type: application/json" \
 | `cancelled` | 予約の取消、または仮押さえの全取りやめで終了した | なし（終端） |
 | `revoked` | 管理者・API が無効化した | なし（終端） |
 | `expired` | `active` / `held` のまま期限を過ぎた | なし |
+| `unconfirmed` | 予約・仮押さえの作成または決定の結果を確認できていない | なし |
 
 遷移は次のとおりです。
 
@@ -184,7 +237,7 @@ used + 取消     → cancelled     POST /api/v1/bookings/:id/cancel
 active/held + 時間経過 → expired
 ```
 
-状態ごとに受け付ける操作は次のとおりです。条件に合わない状態への操作は 409 `invalid_state` です。
+状態ごとに受け付ける操作は次のとおりです。条件に合わない状態への操作は通常 409 `invalid_state` です。`unconfirmed` の予約取消や仮押さえの決定・候補削除・取りやめ、または確認できていない直接予約の同じキーでの再送は 503 `calendar_operation_unconfirmed` です。元の Google カレンダーで予定を確認してください。
 
 | 操作 | 受け付ける状態 |
 |---|---|
@@ -199,13 +252,15 @@ active/held + 時間経過 → expired
 
 ## エンドポイント
 
-日程調整専用の空き検索と、参照・書き込みキーで利用できる12本の操作があります。
+日程調整専用の 3 本と、参照・書き込みキーで利用できる 12 本の操作があります。
 
 | メソッド | パス | 権限 | 説明 |
 |---|---|---|---|
 | GET | [`/api/v1/calendars/google/events`](#get-apiv1calendarsgoogleevents) | read | 指定日（`date`・既定は当日）のイベント一覧 |
 | GET | [`/api/v1/availability`](#get-apiv1availability) | read | 空き候補の検索（`start_date` / `end_date` / `duration_minutes`） |
 | GET | [`/api/v1/scheduling/availability`](#get-apiv1schedulingavailability) | 日程調整専用 | 秘書が提示できる空き候補を検索 |
+| GET | [`/api/v1/scheduling/requests/:id`](#get-apiv1schedulingrequestsid) | 日程調整専用 | 元の依頼 ID で予約結果を照会 |
+| POST | [`/api/v1/scheduling/bookings`](#post-apiv1schedulingbookings) | 日程調整専用 | 依頼者が許可した日時の中から 1 枠を予約 |
 | GET | [`/api/v1/tickets`](#get-apiv1tickets) | read | チケット一覧（`status` / `page` / `per` で絞り込み） |
 | GET | [`/api/v1/tickets/:id`](#get-apiv1ticketsid) | read | チケット 1 件（write かつ未使用ならワンタイム URL も返す） |
 | POST | [`/api/v1/tickets`](#post-apiv1tickets) | write | ワンタイム URL の発行（`ttl_hours`） |
@@ -279,6 +334,7 @@ active/held + 時間経過 → expired
 - 対象は営業日（`/settings` の調整可能な曜日に一致し、かつ日本の祝日でない日）のみ。
 - 期間内の営業日が 5 日を超える場合は先頭 5 日で打ち切り、`capped` を `true` にします。期間の走査自体も最大 366 日で止まります。
 - 候補は営業時間内・30 分刻みで、既存の予定と重ならない枠だけを返します。終日予定は時間を専有しないものとして扱い、候補を塞ぎません。
+- 同じ Google 連携先で結果を確認できていない予約・仮押さえの枠も候補から除きます。
 - 現在時刻 + 5 分より手前に始まる枠（過去・直前）は除外します。
 - 営業日が 1 日も無い期間は `days` が空配列（`capped` は `false`）になります。
 
@@ -316,15 +372,87 @@ active/held + 時間経過 → expired
 |---|---|---|
 | `invalid_params` | 400 | `start_date` / `end_date` の欠落・形式不正、`duration_minutes` の欠落・非数値・15 分の倍数でない・0 以下 |
 | `provider_not_connected` | 503 | Google カレンダーが未連携 |
-| `upstream_error` | 502 | Google API 呼び出しが失敗した |
+| `upstream_error` | 502 | Google の予定を取得できない、または結果未確認の予約枠を読み取れない |
 
 ### GET /api/v1/scheduling/availability
 
-日程調整専用キーを使い、`start_date`、`end_date`（どちらも `YYYY-MM-DD`）、`duration_minutes`（15分単位の正の整数）をクエリに指定します。既存の営業時間、営業日、リードタイムに加え、時間指定の予定・仮押さえ、終日の休暇、「予定あり」の終日予定、昼休憩を確保できない枠を除きます。終日の休暇は「空き」表示でもその日を除きます。
+日程調整専用キーで、Google プライマリカレンダーの空き候補を検索します。`start_date` と `end_date`（`YYYY-MM-DD`）および `duration_minutes`（15 分の正の倍数）を指定します。範囲は両端を含み、終了日は開始日以降です。
 
-応答の `slots` は空き候補の配列です。各候補には時差付きの開始・終了（`starts_at`、`ends_at`）と優先順（`priority`）が付き、所要時間は `duration_minutes` にまとめて返ります。`slots` が空なら、調べた範囲に条件に合う候補がありません。検索上限で未確認の日が残る場合は `unsearched_period` に開始日と終了日が入ります。全期間を調べた場合は `null` です。Googleから必要な予定を取得できなかった場合はエラーを返します。
+候補は営業開始から 30 分刻みで、設定の営業時間・営業日（設定曜日で日本の祝日以外）に収まり、開始が現在時刻の 5 分後以降の枠です。時間指定の予定、同じ Google 連携先で結果未確認の予約・仮押さえの枠、「予定あり」の終日予定や終日の休暇は候補を塞ぎます。終日の休暇は「空き」表示でも対象です。「昼休憩を守る」がオンの場合は昼休憩の警告が付く枠も除きます。
 
-この操作は照会専用です（`query_only: true`）。`request_id` はこの照会の識別子です。予約や仮押さえは作られません。
+候補は開始日時順です。「午前を優先する」がオンの場合は正午までに終了する枠を先に並べます。`priority` はこの順序で付く 1 始まりの番号です。
+
+検索は先頭 5 営業日までで、日付の走査は最大 366 日です。`slots` が空なら、調べた範囲に条件に合う候補がありません。上限で未検索の日が残る場合は `unsearched_period` に両端を含む日付範囲が入り、調べ終わった場合は `null` です。
+
+成功時は HTTP 200 です。たとえば自動確定の条件を満たす場合は次のような結果になります。
+
+```json
+{
+  "request_id": "availability_87d6579d-d4ec-455c-aa97-51e50f8f67b6",
+  "query_only": false,
+  "reason": null,
+  "duration_minutes": 30,
+  "slots": [
+    {"starts_at": "2027-02-03T10:00:00+09:00", "ends_at": "2027-02-03T10:30:00+09:00", "priority": 1}
+  ],
+  "unsearched_period": null
+}
+```
+
+`query_only: true` のとき、`reason` は `booking_unavailable`（自動確定がオフ、固定の暗号鍵がない、または予約に必要な記録を読み書きできない）か `duration_not_allowed`（所要時間が許可リスト外）です。記録を読み取れない場合の候補は、Google から取得できた予定で計算します。実際の確定時には最新の設定と空きを再確認します。
+
+固定の暗号鍵がないときや、予約に必要な記録を読み書きできないときは、照会専用の `request_id` を返します。この ID は保存されず、復旧後も予約・結果照会は 404 `not_found` になります。
+
+入力不正は 400 `invalid_params`、Google の未連携や認証情報の更新失敗は 503 `provider_not_connected`、検索に必要な予定の取得失敗は 502 `upstream_error` です。
+
+### GET /api/v1/scheduling/requests/:id
+
+元の空き検索で発行した `request_id` をパスの `:id` に入れ、検索時と同じ有効な日程調整専用キーで予約結果を照会します。結果は 200 で、下の[予約結果の表](#日程調整の予約結果)に従います。結果が未確定なら、元の連携先の予定を確認できたときに状態を更新します。この照会による予定の作成や招待の送信は発生しません。
+
+検索で発行した未使用の依頼 ID の有効期間は 24 時間です。予約の試行を記録した依頼は最初の試行の記録から 30 日間照会できます。自動確定を停止した後も、照会には同じキーと有効期間を使います。無効な形式、存在しない ID、別のキーで発行された ID、期限切れの ID は 404 `not_found` です。
+
+### POST /api/v1/scheduling/bookings
+
+日程調整専用キーを使い、依頼者が確定を許可した条件から 1 枠を予約します。`selected_starts` と `windows` のどちらか一方を指定します。
+
+| 名前 | 型 | 必須 | 制約・既定値 |
+|---|---|---|---|
+| `request_id` | string | 必須 | 同じキーで行った空き検索の応答で得た依頼 ID。新規予約に使えるのは発行から 24 時間以内 |
+| `requester_name` | string | 必須 | 依頼者名。前後の空白を除いて 1〜100 文字 |
+| `title` | string | 必須 | 予定名。前後の空白を除いて 1〜100 文字 |
+| `selected_starts` | array of strings | いずれか必須 | 依頼者が選んだ、検索時に提示された開始日時の配列（1〜100 件） |
+| `windows` | array of objects | いずれか必須 | 依頼者が確定を許可した時間帯の配列（1〜100 件）。各要素は `starts_at` とそれより後の `ends_at` を持つ |
+| `attendees` | array of strings | | 合意した参加者の確認済みメールアドレス。空要素と大文字・小文字を区別しない重複を除いて最大 50 件。省略時は空配列 |
+| `send_invites` | boolean | | `true` で参加者全員に Google の招待メールを送る。`attendees` に 1 件以上必要。既定は `false` |
+
+日時は `YYYY-MM-DDTHH:MM:SS+09:00` のように秒と時差を付けます。`Z` も指定できます。選択した開始日時または許可された時間帯を、元の検索期間と所要時間に合わせて最新のカレンダーで調べ、優先順で選びます。`windows` の場合は予約枠の全体が 1 つの時間帯に収まる必要があります。許可された日時に空きがなくなった場合は `rejected` になります。
+
+参加者の指定には所有者の「参加者追加・招待を秘書に任せる」設定が必要です。連携時に取得できた所有者のメールアドレスは参加者に加わります。予約条件の項目は表のとおりです。非公開・会議 URL などの指定を追加すると 400 `invalid_params` を返します。
+
+新規予約の成立時は 201 `confirmed`、保存済みの結果や予約の成否を示すその他の結果は 200 です。入力不正は 400 `invalid_params`、依頼 ID が無効または期限切れの場合は 404 `not_found` です。有効な依頼 ID を取得できていれば、応答を受け取れなかったときはまず結果照会を使います。
+
+#### 日程調整の予約結果
+
+指定した `request_id` と結果の `status` を返します。`confirmed` と `cancelled` には `booking_id`、`starts_at`、`ends_at` が入り、取消結果には `google_deleted` も入ります。予約の再検索が上限に達した場合、確定・取消・空きなしの結果には `unsearched_period` が含まれることがあります。
+
+| `status` | 意味 |
+|---|---|
+| `no_record` | 結果照会時のみ。有効な依頼 ID を発行済みで、予約の試行記録がまだない |
+| `confirmed` | Google カレンダーへの登録を確認した。`booking_id` を使い、通常の API でチケットの照会（`read` / `write`）や予約の取消（`write`）ができる |
+| `cancelled` | SUKESAN で取消済み。`google_deleted: true` は Google 側に予定がないことを記録済み。`false` は削除の確認を保存できていない状態 |
+| `rejected` | 予約を登録できなかった。`reason` に理由を返す |
+| `unknown` | 作成の成否を確認できていない、または保存済みの依頼を読み取れない。元の依頼 ID で照会する。結果が分からない場合は自動登録を止め、管理画面または元のカレンダーで確認する |
+| `conflict` | 予約 POST で試行済みの依頼 ID に異なる内容を送った（`reason: content_mismatch`）、または元の試行の枠が今回の検索期間に収まらない（`reason: original_outside_search`）。自動登録を止め、元の依頼 ID で結果を照会する。元の ID が分からなければ、管理画面か元の Google カレンダーで照合する |
+
+`rejected` の `reason` は `booking_disabled`（自動確定が無効）、`calendar_changed`（元の Google 連携を変更または解除済み）、`duration_not_allowed`、`attendees_not_allowed`（参加者追加が委任範囲外）、`unoffered_slot`（提示していない開始日時を指定）、`no_available_slot`（空きがない、または選定枠の開始まで 5 分未満）、`upstream_rejected`（Google が登録を拒否）、`upstream_error`（Google の認証情報や空きの取得に失敗）、`request_expired`（予約処理中に期限切れ）のいずれかです。
+
+新規予約の準備中に一時的な認証情報の読み込みや空きの取得に失敗すると `upstream_error` を返し、依頼は未使用のままです。また、記録を保存している間に依頼 ID の期限や選定枠のリードタイムを過ぎた場合は、Google へ送信せず `rejected` を記録します。
+
+試行を記録した依頼 ID に同じ内容を送ると、保存された結果を返すか、元の Google 連携先で結果を照合します。日時の時差表記や配列の順序が異なっても、同じ内容として扱います。予定・招待・通知を再作成しません。
+
+先行する予約の結果が未確認だった間に、有効な依頼 ID に予約の試行がまだ記録されていなければ、その ID で同じ内容を送ったときに元の試行に結び付けます。照合にはキー・Google 連携・所要時間・正規化した依頼内容を使います。元の枠全体が今回の検索期間に収まれば、元の依頼が先に確定していてもその結果を返します。範囲外なら新しい ID の予約・結果照会で `original_outside_search` を返します。元の予約が確定してから行った検索は、通常どおり別の依頼として扱います。
+
+新しい ID には元の試行と同じ有効期限を適用します。同じ内容を初めて送る時点で元の試行の記録から 30 日が経過していれば、その予約 POST と以後の結果照会は 404 `not_found` です。初回の予約 POST で、旧形式の記録から元の試行の日時を確認できない場合は `unknown` を返します。
 
 ### GET /api/v1/tickets
 
@@ -332,7 +460,7 @@ active/held + 時間経過 → expired
 
 | 名前 | 型 | 必須 | 制約・既定値 |
 |---|---|---|---|
-| `status` | string（クエリ） | | `active` / `held` / `used` / `revoked` / `cancelled` / `expired` のいずれか。省略時は絞り込みなし |
+| `status` | string（クエリ） | | `active` / `held` / `used` / `revoked` / `cancelled` / `expired` / `unconfirmed` のいずれか。省略時は絞り込みなし |
 | `page` | integer（クエリ） | | 既定 1。1 未満・範囲外は端へクランプする |
 | `per` | integer（クエリ） | | `10` / `20` / `50` / `100` のみ。許可外・省略は 10 |
 
@@ -364,11 +492,11 @@ active/held + 時間経過 → expired
 | `id` | 短縮 ID |
 | `status` | 上表のいずれか |
 | `created_at` | 発行日時 |
-| `expires_at` | 有効期限。`active` は `created_at` + `ttl_hours`、`held` は `held_at` + 7 日。それ以外の状態（`used` / `cancelled` / `revoked` / `expired`）は null |
+| `expires_at` | 有効期限。`active` は `created_at` + `ttl_hours`、`held` は `held_at` + 7 日。その他の状態は null |
 | `ttl_hours` | 発行時に選んだ有効期間（24 / 72 / 168）。未保存の古いチケットは 24 として扱う |
 | `requester` | 依頼者名。予約・仮押さえの内容が未登録なら null |
 | `title` | 予定名。同上 |
-| `slot` | 確定した時間帯（`{starts_at, ends_at}`）。未確定（`active` / `held` / 仮押さえの全取りやめ後）は null |
+| `slot` | 確定した時間帯（`{starts_at, ends_at}`）。未確定（`active` / `held` / `unconfirmed` / 仮押さえの全取りやめ後）は null |
 | `used_at` | 予約が確定した日時。未確定なら null |
 | `holds` | 仮押さえ中の候補（`[{starts_at, ends_at}]`・開始時刻順）。`held` 以外は null |
 
@@ -529,9 +657,10 @@ URL のホスト部は `APP_BASE_URL`（本番は必須。未設定の開発環�
 | `idempotency_conflict` | 409 | 過去に同じ `Idempotency-Key` で登録し、取り消した予約がある（「冪等性」参照） |
 | `upstream_error` | 502 | Google への登録が失敗した |
 | `provider_not_connected` | 503 | Google カレンダーが未連携 |
+| `calendar_operation_unconfirmed` | 503 | 予約結果や同じキーでの既存予約を確認できない。元の Google カレンダーで予定を確認する |
 | `rate_limited` | 429 | レート制限超過 |
 
-入力検証エラー・未連携ではチケットを発行しません。登録に失敗した場合の内部チケットは `active` で残さず無効化します（一覧にゴミを残さないため）。監査ログは成功時 `booking_created` / 失敗時 `booking_failed`、Slack 通知は成功時のみです。
+入力検証エラー・未連携ではチケットを発行しません。登録が失敗したと確認できた場合、内部チケットを無効化します。結果を確認できない記録は `unconfirmed` として参照できます。監査ログは成功時 `booking_created` / 登録失敗時 `booking_failed`、Slack 通知は成功時のみです。
 
 ### POST /api/v1/bookings/:id/cancel
 
@@ -550,7 +679,11 @@ URL のホスト部は `APP_BASE_URL`（本番は必須。未設定の開発環�
 
 | フィールド | 説明 |
 |---|---|
-| `event_deleted` | Google の予定を削除できたか。Google 側に既に無い（404 / 410）場合も true。false のときはカレンダーに予定が残っているため手動で削除する（取消自体は成立している） |
+| `event_deleted` | 元の Google カレンダーで予定の削除または不在（404 / 410）を確認できれば `true`。作成時の連携情報がない旧予約、再連携で連携先を確認できない予約、削除を確認できなかった予約では `false`。SUKESAN での取消は成立する |
+| `message` | `event_deleted: false` のときに返る案内。元の Google カレンダーで予定を確認し、残っていれば手動で削除する |
+| `deletion_recorded` | 日程調整で確定した予約の削除確認を保存できなかった場合だけ `false` を追加する。応答は 200 で `status: cancelled` と `event_deleted: true` を返し、後の結果照会では `google_deleted: false` になることがある |
+
+作成時の連携先を確認できない旧予約や再連携後の予約は、チケットの取消まで進め、Google への削除や参加者への取消通知は行いません。
 
 取消後もチケットには登録内容（`requester` / `title` / `slot`）が残るため、一覧では `cancelled` として内容付きで参照できます（仮押さえの全取りやめによる `cancelled` は `slot` を持ちません）。
 
@@ -561,10 +694,15 @@ URL のホスト部は `APP_BASE_URL`（本番は必須。未設定の開発環�
 | `not_found` | 404 | 該当する短縮 ID のチケットが無い |
 | `invalid_params` | 400 | ボディの形式、`notify_attendees` が真偽値でない |
 | `invalid_state` | 409 | `used` でない（未使用・仮押さえ中・既に取消済み・無効化済み）、またはイベント ID を保存していない古い予約 |
-| `provider_not_connected` | 503 | Google カレンダーが未連携（予定を消せないままチケットだけ取消済みにしないよう、遷移の前に判定する） |
+| `provider_not_connected` | 503 | 作成時の連携が記録されている予約で、現在の連携が解除されているか、元の連携のトークン更新が失敗した |
+| `calendar_read_unavailable` | 503 | 取消前に元の Google 連携の情報を読み取れない。取消状態と Google の予定はそのままなので、同じ予約 ID で再試行する |
+| `cancellation_unconfirmed` | 503 | SUKESAN で取消状態を保存できたか確認できない。Google への削除と参加者への取消通知は未実行 |
+| `calendar_operation_unconfirmed` | 503 | 元の登録結果を確認できていない。元の Google カレンダーで予定を確認する |
 | `insufficient_scope` | 403 | `read` キー |
 
-監査ログに `booking_cancelled` を記録し、Slack へ通知します（削除に失敗した場合は手動削除を促す注記が付きます）。
+`cancellation_unconfirmed` の場合は予約の状態を照会します。確定済みなら同じ予約 ID で再試行し、取消済みなら元の Google カレンダーで予定を確認してください。この場合は監査ログに `booking_cancellation_unconfirmed` を記録し、管理者への Slack 通知にも未実行の操作と確認手順を添えます。
+
+取消の保存を確認できた場合は監査ログに `booking_cancelled` を記録し、Slack へ通知します。削除に失敗した場合は手動削除を促し、削除確認の保存に失敗した場合はその旨を監査ログと通知に添えます。
 
 ### POST /api/v1/holds
 
@@ -612,9 +750,10 @@ URL のホスト部は `APP_BASE_URL`（本番は必須。未設定の開発環�
 | `slot_taken` | 409 | いずれかの候補が確保できない（再検証で不可） |
 | `upstream_error` | 502 | `[仮ブロック]` の作成が失敗した（途中まで作成した予定は削除して巻き戻す） |
 | `provider_not_connected` | 503 | Google カレンダーが未連携 |
+| `calendar_operation_unconfirmed` | 503 | 仮押さえの作成結果または失敗時の後処理を確認できない。元の Google カレンダーで予定を確認する |
 | `rate_limited` | 429 | レート制限超過 |
 
-失敗時の内部チケットは `active` で残さず無効化します。監査ログに `hold_created`、Slack へ通知します。
+失敗を確認できた場合は内部チケットを無効化します。作成に成功した場合は監査ログに `hold_created` を記録し、Slack へ通知します。
 
 ### POST /api/v1/holds/:id/confirm
 
@@ -657,10 +796,12 @@ URL のホスト部は `APP_BASE_URL`（本番は必須。未設定の開発環�
 |---|---|---|
 | `not_found` | 404 | 短縮 ID が不明、または `slot_starts_at` がチケットの保存候補に無い |
 | `invalid_state` | 409 | 対象が `held` でない（未使用・決定済み・取りやめ済み・期限切れ）。決定の直前に他経路で状態が変わった場合も含む |
+| `calendar_connection_mismatch` | 409 | 仮押さえを作成した Google 連携先を確認できない。元の Google カレンダーで予定を確認する |
 | `slot_taken` | 409 | 選んだ候補の `[仮ブロック]` が見つからない、または時間帯が変わっている。チケットは `held` のまま |
 | `upstream_error` | 502 | その確認に失敗した。チケットは `held` のまま |
 | `invalid_params` | 400 | ボディの形式、`slot_starts_at` の欠落・型不正、任意項目の不正 |
 | `provider_not_connected` | 503 | Google カレンダーが未連携 |
+| `calendar_operation_unconfirmed` | 503 | 仮押さえの作成・決定の結果を確認できない。元の Google カレンダーで予定を確認する |
 | `insufficient_scope` | 403 | `read` キー |
 
 部分失敗（件名更新・他候補の削除）は 502 ではなく 200 + フラグで伝えます。監査ログに `hold_confirmed`、Slack へ通知します。
@@ -749,7 +890,7 @@ Idempotency-Key: yamada-20260805-1000
 - 内容の一致は検証しません。同じキーで違う `slot` や `title` を送っても、最初に登録した内容がそのまま返ります。キーは 1 回の登録操作に 1 つ割り当ててください。
 - 失敗したキーは再利用できます。登録が 502 で終わった内部チケットは無効化されるためリプレイ対象にならず、同じキーでの再試行がそのまま新規登録として通ります。
 - 取消済みの予約とのキー再利用は不可です。Google は削除した予定の ID を再利用できないため、取り消した予約と同じキーで登録すると 409 `idempotency_conflict` になります（予定が無いのに成功を返さないための設計）。取消後に同じ枠を登録し直す場合は新しいキーを指定してください。
-- 同一キーの同時実行では、2 本目が 409 `slot_taken` になり得ます（先に登録した 1 本目の予定がその時間帯を埋めるため）。予定は 1 件のままで二重登録は起きません。逐次のリトライはリプレイ応答で吸収されます。
+- 同じキーを同時に送った場合も、先に登録が確定すれば残りは保存された結果を返します。結果未確認の予約がある場合の再送は 503 `calendar_operation_unconfirmed` です。
 
 ### 応答を受け取れなかった場合
 
@@ -772,20 +913,26 @@ Idempotency-Key: yamada-20260805-1000
 | `invalid_date` | 400 | `date` の形式が不正 | `GET /api/v1/calendars/google/events` のみ |
 | `unauthorized` | 401 | `Authorization: Bearer` が無い・一致するキーが無い | 全エンドポイント（監査ログ `api_auth_failed`） |
 | `forbidden` | 403 | 接続元が loopback でない | 全エンドポイント |
-| `insufficient_scope` | 403 | キーにその操作を許可していない | 参照キーで POST、または日程調整専用キーで GET 以外（監査ログ `api_scope_denied`） |
-| `not_found` | 404 | API キーが未発行、短縮 ID が不明、`slot_starts_at` が保存候補に無い、未定義のパス・メソッド | 全エンドポイント |
+| `insufficient_scope` | 403 | キーにその操作を許可していない | 参照キーで POST、日程調整専用 API で GET と予約 POST 以外（監査ログ `api_scope_denied`） |
+| `not_found` | 404 | API キーが未発行、短縮 ID・依頼 ID が不明、`slot_starts_at` が保存候補に無い、未定義のパス・メソッド | 全エンドポイント |
+| `ambiguous_id` | 409 | 同じ短縮 ID に複数のチケットが一致し、対象を特定できない | パスでチケットの短縮 ID を受け取る操作 |
 | `slot_taken` | 409 | 空き再検証で枠が使えない、または決定する候補の `[仮ブロック]` が削除・移動されている | `POST /api/v1/bookings`、`POST /api/v1/holds`、`POST /api/v1/holds/:id/confirm` |
 | `invalid_state` | 409 | チケットの状態が操作と合わない | `revoke`、`bookings/:id/cancel`、`holds/:id/*` |
+| `calendar_connection_mismatch` | 409 | 仮押さえを作成した Google 連携先を確認できない | `POST /api/v1/holds/:id/confirm` |
 | `idempotency_conflict` | 409 | 過去の予約で使った `Idempotency-Key` | `POST /api/v1/bookings` |
 | `rate_limited` | 429 | レート制限超過（60 回/分、POST は追加で 10 回/分） | 全エンドポイント |
-| `upstream_error` | 502 | Google API 呼び出しの失敗（詳細は応答に出さない） | events / availability / bookings / holds |
-| `provider_not_connected` | 503 | Google カレンダーが未連携、またはトークン更新に失敗している | 全エンドポイント（Google を使う操作） |
+| `upstream_error` | 502 | Google API 呼び出しに失敗した、または空きの確認に必要な記録を読み取れない（詳細は応答に出さない） | events / availability / scheduling/availability / bookings / holds |
+| `provider_not_connected` | 503 | Google カレンダーが未連携、またはトークン更新に失敗している | events / availability / scheduling/availability / bookings / holds など連携を必要とする操作 |
+| `ticket_lookup_unavailable` | 503 | 短縮 ID の判定に必要な記録を読み取れない | パスでチケットの短縮 ID を受け取る操作 |
+| `calendar_read_unavailable` | 503 | Google 連携の情報を読み取れない、または操作の直前に連携が変わった | 予約・仮押さえの作成、予約の取消 |
+| `cancellation_unconfirmed` | 503 | 取消状態を保存できたか確認できない | `POST /api/v1/bookings/:id/cancel` |
+| `calendar_operation_unconfirmed` | 503 | カレンダー操作の結果を確認できない | 予約の作成・再送・取消、仮押さえの作成・決定・候補削除・取りやめ |
 
 想定外のサーバエラー（500）だけは JSON エンベロープではなくプレーンテキストを返します。
 
 ## 制約・運用上の注意
 
-- 操作できるのは直近 30 日に発行されたチケットだけです。短縮 ID からチケットを引ける範囲がこれに一致するため、それより古い予約は API から参照・取消できません（`404 not_found`）。
+- 通常の API で短縮 ID を使って参照・取消できるのは直近 30 日に発行されたチケットです。日程調整専用 API の結果照会には [依頼 ID の有効期間](#get-apiv1schedulingrequestsid)が適用されます。
 - 削除できるのは SUKESAN 経由で作成した予定だけです。イベント ID はクライアントから受け取らず、チケットに保存した値のみを使うため、任意の予定を API から消すことはできません。
 - `write` キーは管理者相当の権限を持ちます。依頼者がブラウザで作った仮押さえも、holder（仮押さえを行ったブラウザ）の照合なしに API から決定・削除できます。API はセッションを持たないためこの照合ができない、という前提での設計です。
 - 部分失敗は成功応答のフィールドで伝えます。カレンダー操作が一部失敗しても、チケットの遷移（決定・取消・取りやめ）は成立させたうえで次のフィールドで通知します。
@@ -794,6 +941,7 @@ Idempotency-Key: yamada-20260805-1000
   - `event_deleted`: 取消した予約の予定を削除できたか
   - いずれの場合も残った予定は管理者が手動で削除します。`[仮ブロック]` の prefix で探せます。
 - 書き込み操作は監査ログに 1 行 JSON で記録します（`ticket_create` / `ticket_revoke` / `booking_created` / `booking_failed` / `booking_cancelled` / `hold_created` / `hold_confirmed` / `hold_deleted` / `hold_cancelled`）。対象はチケットの短縮 ID とキーのシステム名（`via=api:<システム名>`）で、依頼者名・予定名などは記録しません。
+- 日程調整専用 API は、予約試行の結果と、結果照会で初めて確定した結果を `scheduling_booking` として記録します。短縮 ID、キーのシステム名、結果の `status` が記録されます。
 - `SLACK_WEBHOOK_URL` を設定している場合、予約の登録・予約の取消・仮押さえの作成・決定・全取りやめを管理者の Slack へ通知します（文面に「API 経由: `<システム名>`」が付きます）。チケットの発行・無効化と候補の個別削除、冪等キーによるリプレイ応答は通知しません。通知はベストエフォートで、失敗しても操作自体は成功します。
 - 反映先は Google の `primary` カレンダーです。時刻はすべて `APP_TIMEZONE`（既定 `Asia/Tokyo`）で解釈します。
 - 同一枠の二重予約防止は単一インスタンス運用を前提にしたロックで実現しています。レート制限のカウンタもプロセス内メモリです。

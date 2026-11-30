@@ -3,8 +3,7 @@
 
 ENV["BUNDLE_GEMFILE"] = File.expand_path("../Gemfile", __dir__)
 require "bundler/setup"
-require "mcp"
-require_relative "../lib/scheduling_availability_client"
+require_relative "../lib/scheduling_mcp"
 
 begin
   client = SchedulingAvailabilityClient.new
@@ -12,58 +11,7 @@ rescue SchedulingAvailabilityClient::ConfigurationError => e
   abort e.message
 end
 
-date = { type: "string", format: "date", pattern: "^#{SchedulingAvailabilityClient::DATE_PATTERN}$" }
-timestamp = { type: "string", format: "date-time",
-              pattern: "^#{SchedulingAvailabilityClient::DATE_PATTERN}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$" }
-duration = { type: "integer", minimum: 15, multipleOf: 15 }
-result_schema = MCP::Tool::OutputSchema.new(
-  additionalProperties: false,
-  required: %w[request_id query_only reason duration_minutes slots unsearched_period],
-  properties: {
-    request_id: {
-      type: "string",
-      pattern: "^availability_[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
-    },
-    query_only: { const: true },
-    reason: { const: "booking_unavailable" },
-    duration_minutes: duration,
-    slots: {
-      type: "array",
-      items: {
-        type: "object",
-        required: %w[starts_at ends_at priority],
-        additionalProperties: false,
-        properties: { starts_at: timestamp, ends_at: timestamp, priority: { type: "integer", minimum: 1 } }
-      }
-    },
-    unsearched_period: {
-      type: %w[object null],
-      required: %w[start_date end_date],
-      additionalProperties: false,
-      properties: { start_date: date, end_date: date }
-    }
-  }
-)
-
-tool = MCP::Tool.define(
-  name: "search_availability",
-  description: "SUKESAN で希望期間の空き時間を検索します。開始日と終了日を含めて検索し、未検索の期間も返します。",
-  annotations: { read_only_hint: true, destructive_hint: false, open_world_hint: false },
-  input_schema: {
-    additionalProperties: false,
-    required: %w[start_date end_date duration_minutes],
-    properties: { start_date: date, end_date: date, duration_minutes: duration }
-  },
-  output_schema: result_schema
-) do |start_date:, end_date:, duration_minutes:|
-  result = client.search(start_date:, end_date:, duration_minutes:)
-  result_schema.validate_result(result)
-  MCP::Tool::Response.new([{ type: "text", text: JSON.generate(result) }], structured_content: result)
-rescue SchedulingAvailabilityClient::RequestError => e
-  MCP::Tool::Response.new([{ type: "text", text: e.message }], error: true)
-rescue MCP::Tool::OutputSchema::ValidationError
-  MCP::Tool::Response.new([{ type: "text", text: SchedulingAvailabilityClient::INVALID_RESPONSE }], error: true)
-end
-
-server = MCP::Server.new(name: "sukesan", tools: [tool])
+# 各ツールで検証し、引数を含み得る SDK のエラー文は返さない。
+configuration = MCP::Configuration.new(validate_tool_call_arguments: false)
+server = MCP::Server.new(name: "sukesan", tools: SchedulingMcp.new(client).tools, configuration:)
 MCP::Server::Transports::StdioTransport.new(server).open

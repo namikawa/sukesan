@@ -1,9 +1,11 @@
 # frozen_string_literal: true
 
 require "openssl"
+require "securerandom"
 require "time"
 require_relative "ticket_store"
 require_relative "google_calendar_client"
+require_relative "pending_scheduling_slots"
 
 # ワンタイム URL からの予約登録（中核トランザクション）を担うサービス。
 #
@@ -11,8 +13,9 @@ require_relative "google_calendar_client"
 # HTTP 層から分離して単体テスト可能にする。Web 関心（params 検証・HTTP ステータス・session/flash）は
 # ルート側に残す。
 class BookingService
-  # status: :ok / :slot_taken / :ticket_used / :api_failure / :idempotency_conflict
-  Result = Struct.new(:status, :meet_link, keyword_init: true)
+  # status: :ok / :slot_taken / :ticket_used / :api_failure / :idempotency_conflict /
+  # :unconfirmed / :connection_changed / :replayed
+  Result = Struct.new(:status, :meet_link, :ticket, keyword_init: true)
 
   # 入力（token・冪等キーなど）から決定的に導く Google イベント ID。再試行で同じ ID になり、
   # Google 側の一意制約（409）で重複作成を防ぐ。入力は直接使わず HMAC で隠す
@@ -21,11 +24,13 @@ class BookingService
     "sukesan#{OpenSSL::HMAC.hexdigest('SHA256', key, material)[0, 40]}"
   end
 
-  def initialize(lock:, availability:, calendar_client:, event_id_key:)
+  def initialize(lock:, availability:, calendar_client:, event_id_key:, connection_id: nil, connection_valid: nil)
     @lock = lock
     @availability = availability
     @calendar_client = calendar_client
     @event_id_key = event_id_key
+    @connection_id = connection_id
+    @connection_valid = connection_valid
   end
 
   # token を消費し、event を Google カレンダーへ登録する。予約は 1 件ずつ直列化し、別トークン同士が
@@ -35,26 +40,53 @@ class BookingService
   # event_id: 登録に使う Google イベント ID（未指定なら token から導く）。外部システムからの直接予約は
   # Idempotency-Key 由来の ID を渡し、リトライ時の重複作成を Google 側の 409 で吸収する。
   def call(token:, event:, ticket_attrs:, attendees: [], request_meet: false, send_invites: false,
-           private_event: false, event_id: nil)
+           private_event: false, event_id: nil, &replay)
     @lock.synchronize do
+      previous = replay&.call
+      return Result.new(status: :replayed, ticket: previous) if previous
+      return Result.new(status: :connection_changed) unless connection_current?
       # ロック内で最新の空き状況を取り直して再検証する（依頼者が見た古い結果は信用しない）。
       return Result.new(status: :slot_taken) unless @availability.slot_available?(event.starts_at, event.ends_at)
 
-      # 登録するイベント ID はチケットにも保存する（取消は「チケット保存値の event_id」だけを対象にし、
-      # クライアントから event id を受け取らないため）。
-      id = event_id || self.class.event_id(@event_id_key, token.to_s)
-      attrs = ticket_attrs.merge("event_id" => id)
-
-      # 二重登録を防ぐため、カレンダー登録より先に token を使用済みにする。
-      # 同時送信で既に使われていれば false（登録は行わない）。
-      return Result.new(status: :ticket_used) unless TicketStore.use!(token, attrs: attrs)
-
-      register(token, event, attendees, request_meet: request_meet, send_invites: send_invites,
-                                        private_event: private_event, id: id, id_from_caller: !event_id.nil?)
+      reserve_and_register(token, event, ticket_attrs, attendees, request_meet: request_meet,
+                                                                  send_invites: send_invites,
+                                                                  private_event: private_event, event_id: event_id)
     end
+  rescue PendingSchedulingSlots::Unavailable
+    Result.new(status: :api_failure)
   end
 
   private
+
+  def connection_current?
+    @connection_valid.nil? || @connection_valid.call
+  end
+
+  def reserve_and_register(token, event, ticket_attrs, attendees, event_id:, **)
+    id = event_id || self.class.event_id(@event_id_key, token.to_s)
+    operation_id = SecureRandom.uuid
+    now = Time.now
+    consumed = consume_ticket(token, ticket_attrs, id, operation_id, now)
+    return Result.new(status: :unconfirmed) if consumed == :unconfirmed
+    return Result.new(status: :ticket_used) unless consumed
+
+    result = register(token, event, attendees, id: id, id_from_caller: !event_id.nil?, **)
+    return result unless result.status == :ok
+    return result if TicketStore.confirm_calendar_operation!(token, operation_id, status: "used", now: now)
+
+    Result.new(status: :unconfirmed)
+  end
+
+  # Google へ送る前にチケットを消費し、取消に使う event id と結果未確認の試行を保存する。
+  def consume_ticket(token, ticket_attrs, id, operation_id, now)
+    attrs = ticket_attrs.merge("event_id" => id, "calendar_operation_id" => operation_id,
+                               "calendar_connection_id" => @connection_id)
+    TicketStore.start_calendar_operation(
+      token, status: "used", operation_id: operation_id, now: now, recovered: true
+    ) do
+      TicketStore.use!(token, attrs: attrs, now: now)
+    end
+  end
 
   # id_from_caller: 登録に使う ID を呼び出し側が指定したか（＝ token 由来でないか）。409 の扱いを分けるために使う。
   def register(token, event, attendees, request_meet:, send_invites:, private_event:, id:, id_from_caller:)
@@ -82,8 +114,7 @@ class BookingService
   def conflict_result(token, error, id_from_caller, id:, event:, request_meet:)
     return recover_or_fail(token, error, id: id, event: event, request_meet: request_meet) unless id_from_caller
 
-    TicketStore.reactivate!(token)
-    Result.new(status: :idempotency_conflict)
+    reactivate(token, :idempotency_conflict)
   end
 
   # 応答の受信に失敗しても Google 側では作成できていることがある（タイムアウト等）。存在を 1 回だけ
@@ -95,8 +126,14 @@ class BookingService
     return ok_result(created, request_meet) if created
 
     warn "[BookingService] 登録失敗: #{error.class}（token を有効へ戻します）"
-    TicketStore.reactivate!(token)
-    Result.new(status: :api_failure)
+    reactivate(token, :api_failure)
+  end
+
+  def reactivate(token, status)
+    Result.new(status: TicketStore.reactivate!(token) ? status : :unconfirmed)
+  rescue StandardError => e
+    warn "[BookingService] 予約失敗後の状態確認失敗: #{e.class}"
+    Result.new(status: :unconfirmed)
   end
 
   # ID の予定を取得し、今回の登録内容と一致すれば返す（無い・削除済み・別の予定・確認自体が失敗した場合は nil）。

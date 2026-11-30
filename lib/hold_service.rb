@@ -9,6 +9,7 @@ require_relative "ticket_transitions"
 require_relative "google_calendar_client"
 require_relative "event"
 require_relative "event_format"
+require_relative "pending_scheduling_slots"
 
 # 複数カレンダー仮押さえの中核トランザクション（作成・決定・個別削除・全取りやめ）を担うサービス。
 #
@@ -18,7 +19,7 @@ require_relative "event_format"
 #
 # セキュリティ上の設計制約: 操作対象のイベント ID はチケットに保存した値のみを使う。
 # クライアント入力から event id を受け取ってはならない（任意イベント削除への横展開を防ぐ）。
-class HoldService
+class HoldService # rubocop:disable Metrics/ClassLength
   MAX_HOLDS = 5
   TITLE_PREFIX = "[仮ブロック] "
 
@@ -27,13 +28,15 @@ class HoldService
   #   失敗した（いずれも決定していない）。
   # failed_deletes: 削除に失敗した仮押さえイベント数（[仮ブロック] のままカレンダーに残る）
   # patch_failed: 決定イベントの件名更新に失敗した（決定自体は成立している）
-  Result = Struct.new(:status, :meet_link, :failed_deletes, :patch_failed, keyword_init: true)
+  Result = Struct.new(:status, :meet_link, :failed_deletes, :patch_failed, :calendar_mismatch, keyword_init: true)
 
-  def initialize(lock:, availability:, calendar_client:, event_id_key:)
+  def initialize(lock:, availability:, calendar_client:, event_id_key:, connection_id: nil, connection_valid: nil)
     @lock = lock
     @availability = availability
     @calendar_client = calendar_client
     @event_id_key = event_id_key
+    @connection_id = connection_id
+    @connection_valid = connection_valid
   end
 
   # 仮押さえを作成する（active → held）。slots は [[Time, Time], ...]（件数・重複はルート側で検証済み）。
@@ -42,15 +45,14 @@ class HoldService
   # 件名は仮押さえの時点で露出するため、作成時に指定する。決定は patch で visibility に触れず維持される）。
   def hold(token:, requester:, title:, slots:, holder_key:, private_event: false, now: Time.now)
     @lock.synchronize do
+      return Result.new(status: :connection_changed) unless connection_current?
       return Result.new(status: :slot_taken) unless slots.all? { |s, e| @availability.slot_available?(s, e) }
 
-      attempt = SecureRandom.hex(8)
-      holds = slots.map { |s, e| hold_entry(token, attempt, s, e) }
-      attrs = { "requester" => requester, "title" => title, "holder_key" => holder_key, "holds" => holds }
-      return Result.new(status: :ticket_used) unless TicketStore.hold!(token, attrs: attrs, now: now)
-
-      create_hold_events(token, requester, title, holds, now, private_event: private_event)
+      reserve_and_hold(token, slots, requester: requester, title: title, holder_key: holder_key,
+                                     private_event: private_event, now: now)
     end
+  rescue PendingSchedulingSlots::Unavailable
+    Result.new(status: :api_failure)
   end
 
   # 仮押さえから 1 件を決定する（held → used）。決定イベントを確定形へ更新し、他の候補を削除する。
@@ -61,44 +63,104 @@ class HoldService
   def confirm(token:, slot_start:, attendees: [], video_url: "", request_meet: false, send_invites: false,
               now: Time.now)
     @lock.synchronize do
-      rejected = precheck_confirm(token, slot_start, now)
-      return rejected if rejected
-
-      attrs = attendees.empty? ? {} : { "attendees" => attendees }
-      holds = TicketStore.confirm_hold!(token, slot_start: slot_start, attrs: attrs, now: now)
-      return Result.new(status: :not_held) if holds.nil?
-
-      chosen = holds.find { |h| h["slot_start"] == slot_start }
       ticket = TicketStore.find(token, now: now)
-      meet_link, patch_failed = patch_chosen(chosen, ticket, video_url: video_url, attendees: attendees,
-                                                             request_meet: request_meet,
-                                                             send_invites: send_invites)
-      failed = delete_events(holds - [chosen])
-      Result.new(status: :ok, meet_link: meet_link, failed_deletes: failed, patch_failed: patch_failed)
+      chosen = TicketTransitions.find_hold(ticket, slot_start, now: now)
+      return Result.new(status: :not_held) if chosen.nil?
+      return Result.new(status: :calendar_mismatch) unless calendar_matches?(ticket)
+
+      status = check_hold_event(chosen)
+      return Result.new(status: status) unless status == :ok
+
+      confirm_chosen(token, chosen, ticket, now: now, video_url: video_url, attendees: attendees,
+                                            request_meet: request_meet, send_invites: send_invites)
     end
   end
 
   # 仮押さえから 1 件を取り除く（最後の 1 件なら cancelled）。対応するイベントも削除する。
   def remove(token:, slot_start:, now: Time.now)
     @lock.synchronize do
+      original_calendar = calendar_matches?(TicketStore.find(token, now: now))
       removed = TicketStore.remove_hold!(token, slot_start: slot_start, now: now)
       return Result.new(status: :not_held) if removed.nil?
 
-      Result.new(status: :ok, failed_deletes: delete_events([removed]))
+      remove_events([removed], original_calendar)
     end
   end
 
   # 仮押さえをすべて取りやめて終了する（held → cancelled）。イベントもすべて削除する。
   def cancel(token:, now: Time.now)
     @lock.synchronize do
+      original_calendar = calendar_matches?(TicketStore.find(token, now: now))
       holds = TicketStore.cancel_hold!(token, now: now)
       return Result.new(status: :not_held) if holds.nil?
 
-      Result.new(status: :ok, failed_deletes: delete_events(holds))
+      remove_events(holds, original_calendar)
     end
   end
 
   private
+
+  def connection_current?
+    @connection_valid.nil? || @connection_valid.call
+  end
+
+  def reserve_and_hold(token, slots, requester:, title:, holder_key:, private_event:, now:)
+    attempt = SecureRandom.uuid
+    holds = slots.map { |s, e| hold_entry(token, attempt, s, e) }
+    attrs = { "requester" => requester, "title" => title, "holder_key" => holder_key, "holds" => holds,
+              "calendar_connection_id" => @connection_id, "calendar_operation_id" => attempt }
+    held = TicketStore.start_calendar_operation(
+      token, status: "held", operation_id: attempt, now: now, recovered: true
+    ) do
+      TicketStore.hold!(token, attrs: attrs, now: now)
+    end
+    return Result.new(status: :unconfirmed) if held == :unconfirmed
+    return Result.new(status: :ticket_used) unless held
+
+    result = create_hold_events(token, requester, title, holds, now, private_event: private_event)
+    finish_calendar_operation(token, attempt, result, status: "held", now: now)
+  end
+
+  def confirm_chosen(token, chosen, ticket, now:, attendees:, **)
+    attempt = SecureRandom.uuid
+    holds = reserve_confirmation(token, chosen, ticket, attempt, attendees: attendees, now: now)
+    return Result.new(status: :unconfirmed) if holds == :unconfirmed
+    return Result.new(status: :not_held) if holds.nil?
+
+    meet_link, patch_failed = patch_chosen(chosen, ticket, attendees: attendees, **)
+    failed = delete_events(holds - [chosen])
+    result = Result.new(status: :ok, meet_link: meet_link, failed_deletes: failed, patch_failed: patch_failed)
+    finish_calendar_operation(token, attempt, result, status: "used", now: now)
+  end
+
+  def reserve_confirmation(token, chosen, ticket, attempt, attendees:, now:)
+    attrs = { "calendar_operation_id" => attempt, "calendar_operation_confirmed" => false }
+    attrs["attendees"] = attendees unless attendees.empty?
+    TicketStore.start_calendar_operation(
+      token, status: "used", operation_id: attempt, now: now, recovered: ticket.fetch("holds")
+    ) do
+      TicketStore.confirm_hold!(token, slot_start: chosen.fetch("slot_start"), attrs: attrs, now: now)
+    end
+  end
+
+  def finish_calendar_operation(token, attempt, result, status:, now:)
+    return result unless result.status == :ok
+    return result if TicketStore.confirm_calendar_operation!(token, attempt, status: status, now: now)
+
+    Result.new(status: :unconfirmed)
+  end
+
+  def calendar_matches?(ticket)
+    return true unless @connection_valid
+
+    @connection_id && ticket&.fetch("calendar_connection_id", nil) == @connection_id && connection_current?
+  end
+
+  def remove_events(entries, original_calendar)
+    return Result.new(status: :ok, failed_deletes: entries.size, calendar_mismatch: true) unless original_calendar
+
+    Result.new(status: :ok, failed_deletes: delete_events(entries))
+  end
 
   # token・試行ごとのランダム値（attempt）・スロットから導くイベント ID を持つ hold エントリ。
   # 同じ token・同じ候補でも試行ごとに ID が変わる。失敗時の後始末で削除した ID は Google で再利用できず、
@@ -121,8 +183,7 @@ class HoldService
     # 途中で失敗したら（409 を含む）、作成を試みたイベントをすべて削除してチケットを active へ戻す
     # （再試行できるようにする）。作られていない ID の削除は delete_event が成功として扱う。
     warn "[HoldService] 仮押さえの作成失敗: #{e.class}（作成を試みたイベントを削除します）"
-    rollback_attempted(token, attempted)
-    Result.new(status: :api_failure)
+    Result.new(status: rollback_attempted(token, attempted) ? :api_failure : :unconfirmed)
   end
 
   def create_hold_event(entry, requester, title, now, private_event:)
@@ -141,16 +202,6 @@ class HoldService
       description: "#{EventFormat.description(requester: requester)}\n" \
                    "調整ツールの仮押さえです。#{deadline} までに 1 件に決定されます。"
     )
-  end
-
-  # 決定の前に、チケットを変えずに決定できるかを確かめる。決定できなければその Result（:not_held /
-  # :slot_taken / :api_failure）、できれば nil を返す。held でない・候補が無ければ Google には問い合わせない。
-  def precheck_confirm(token, slot_start, now)
-    entry = TicketTransitions.find_hold(TicketStore.find(token, now: now), slot_start, now: now)
-    return Result.new(status: :not_held) if entry.nil?
-
-    status = check_hold_event(entry)
-    Result.new(status: status) unless status == :ok
   end
 
   # 決定する候補の [仮ブロック] が Google 上に同じ時間帯で残っているか。戻り値は :ok / :slot_taken
@@ -196,5 +247,8 @@ class HoldService
   def rollback_attempted(token, attempted)
     delete_events(attempted)
     TicketStore.reactivate!(token)
+  rescue StandardError => e
+    warn "[HoldService] 仮押さえ失敗後の状態確認失敗: #{e.class}"
+    false
   end
-end
+end # rubocop:enable Metrics/ClassLength

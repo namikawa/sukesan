@@ -78,8 +78,8 @@ RSpec.describe "日程調整 API の認証と権限" do
     expect(error_code).to eq("not_found")
   end
 
-  it "専用キーは日程調整 API の GET 以外に使えない" do
-    post "/api/v1/scheduling/bookings", {}, auth(scheduling_key)
+  it "専用キーで書き込みできるのは予約登録の入口だけ" do
+    post path, {}, auth(scheduling_key)
     expect(last_response.status).to eq(403)
     expect(error_code).to eq("insufficient_scope")
 

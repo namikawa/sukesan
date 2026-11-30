@@ -51,7 +51,7 @@ RSpec.describe "API キーのスコープ認可" do
   end
 
   it "write キーは参照系も呼べる（write は read を包含する）" do
-    allow(TokenStore).to receive(:load).and_return({ "access_token" => "fake", "expires_at" => 4_102_444_800 })
+    TokenStore.save("access_token" => "fake", "expires_at" => 4_102_444_800)
     stub_request(:get, %r{googleapis\.com/calendar/v3/calendars/primary/events})
       .to_return(status: 200, body: { "items" => [] }.to_json, headers: { "Content-Type" => "application/json" })
 

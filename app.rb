@@ -89,6 +89,7 @@ SESSION_SECRET = session_secret
 # トークン暗号化の鍵。本番は必須、開発は未設定ならセッション鍵から導出する。
 # 文字列を SHA-256 で 32 バイト（AES-256）に変換して使う。
 token_key = ENV["TOKEN_ENCRYPTION_KEY"].to_s
+SCHEDULING_BOOKING_ENABLED = !(token_key.empty? ? ENV.fetch("SESSION_SECRET", nil) : token_key).to_s.strip.empty?
 if token_key.empty?
   raise "TOKEN_ENCRYPTION_KEY must be set when APP_ENV/RACK_ENV=production" if settings.production?
 
@@ -101,6 +102,7 @@ TicketStore.configure(token_cipher_key) # チケット（トークン・PII を�
 # 決定的な Google イベント ID を作るための HMAC 鍵（暗号鍵から用途別に派生）。
 # token から ID を決定的に導き、再試行時の重複作成を Google 側の一意制約で防ぐ（BookingService 参照）。
 EVENT_ID_KEY = OpenSSL::HMAC.digest("SHA256", token_cipher_key, "sukesan-event-id")
+SCHEDULING_REQUEST_ID_KEY = OpenSSL::HMAC.digest("SHA256", token_cipher_key, "sukesan-scheduling-request-id")
 
 # アクセスログで /t/<token> を相関可能な短縮 ID に置換するための HMAC 鍵（暗号鍵から用途別に派生）。
 # 生の bearer token をログに残さない（MaskedAccessLogger 参照）。
@@ -278,10 +280,17 @@ helpers do
     "~#{MaskedAccessLogger.token_short_id(LOG_TOKEN_ID_KEY, token)}"
   end
 
-  # 短縮 ID（API のチケット識別子）から実チケットを引く。ID から生 token は復元できないため、
-  # 一覧と同じ直近 30 日分を走査して照合する（件数が限られるため線形で十分）。
+  # 一覧に出るチケットに加え、秘書の予約で短縮 ID が見える記録も衝突の確認に使う。
   def find_ticket_by_api_id(id)
-    TicketStore.all.find { |ticket| audit_ticket_id(ticket["token"]) == id }
+    return unless /\A~[0-9a-f]{8}\z/.match?(id)
+
+    matches = TicketStore.api_id_candidates.select { |ticket, _listed| audit_ticket_id(ticket.fetch("token")) == id }
+    api_error!(409, "ambiguous_id", "短縮 ID が複数のチケットに一致します。") if matches.size > 1
+    ticket, listed = matches.first
+    ticket if listed
+  rescue StandardError => e
+    warn "[TicketStore] 短縮 ID の照合失敗: #{e.class}"
+    api_error!(503, "ticket_lookup_unavailable", "短縮 ID の一致を確認できません。")
   end
 
   # Idempotency-Key から決定的に導く Google イベント ID（キー未指定なら nil＝token 由来の既定を使う）。

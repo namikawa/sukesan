@@ -207,6 +207,19 @@ RSpec.describe TicketStore do
   end
 
   describe ".use!" do
+    it "通常予約では置換後のディレクトリ同期だけが失敗しても、使用済みの記録で後続処理へ進める" do
+      token = described_class.create(now: now)
+      allow_any_instance_of(File).to receive(:fsync).and_wrap_original do |sync|
+        raise Errno::EIO if sync.receiver.path == ENV.fetch("TICKETS_DIR")
+
+        sync.call
+      end
+      expect do
+        expect(described_class.use!(token, attrs: {}, now: now)).to be(true)
+      end.to output(/ディレクトリ同期に失敗/).to_stderr
+      expect(described_class.find(token, now: now)).to include("status" => "used")
+    end
+
     it "有効なら使用済みにし、入力値を保存する" do
       token = described_class.create(now: now)
       ok = described_class.use!(token, attrs: { "requester" => "山田", "title" => "打合せ" }, now: now)

@@ -23,16 +23,20 @@ class FirestoreTokenStore
   def with_lock(provider, &) = lock_for(provider).synchronize(&)
 
   def load(provider = :google)
-    snapshot = doc(provider).get
-    return nil unless snapshot.exists?
-
-    enc = snapshot[:enc]
-    return nil if enc.nil?
-
-    JSON.parse(@cipher.decrypt(enc))
+    load!(provider)
   rescue StandardError => e
     warn "[FirestoreTokenStore] 読み込み失敗 (provider=#{provider}): #{e.class}（未連携として扱います）"
     nil
+  end
+
+  def load!(provider = :google)
+    snapshot = doc(provider).get
+    return nil unless snapshot.exists?
+
+    saved = JSON.parse(@cipher.decrypt(snapshot[:enc]))
+    raise IOError, "invalid token record" unless saved.is_a?(Hash)
+
+    saved
   end
 
   def save(token_hash, provider = :google)
