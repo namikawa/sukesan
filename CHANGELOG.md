@@ -1,6 +1,6 @@
 # 変更履歴
 
-## 未リリース
+## [1.1.0] - 2026-12-01
 
 ### 追加
 
@@ -184,6 +184,7 @@
 - Google カレンダー（必須）。Outlook 同期を使う場合は Microsoft のアプリ登録
 - macOS（launchd）/ Linux（systemd）/ Cloud Run（`max-instances 1`）
 
+[1.1.0]: https://github.com/namikawa/sukesan/compare/v1.0.6...v1.1.0
 [1.0.6]: https://github.com/namikawa/sukesan/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/namikawa/sukesan/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/namikawa/sukesan/compare/v1.0.3...v1.0.4
