@@ -12,6 +12,7 @@ require "rack/common_logger"
 class MaskedAccessLogger < Rack::CommonLogger
   # /t/ に続く最初のセグメントを token とみなして置換する（実在しないサブパスへのアクセスも含めて隠す）。
   TICKET_PATH_RE = %r{\A(/t/)([^/]+)}
+  SCHEDULING_LOOKUP_RE = %r{\A(/api/v1/scheduling/requests/)[^/]+}
   CALLBACK_PATH_RE = %r{\A/auth/[^/]+/callback\z}
 
   # token → 短縮 ID の導出。監査ログ等の他のログでも同じ ID で相関できるよう、クラスメソッドで共有する。
@@ -36,6 +37,8 @@ class MaskedAccessLogger < Rack::CommonLogger
     masked = env.dup
     if TICKET_PATH_RE.match?(path)
       masked["PATH_INFO"] = mask_ticket_path(path)
+    elsif SCHEDULING_LOOKUP_RE.match?(path)
+      masked["PATH_INFO"] = path.sub(SCHEDULING_LOOKUP_RE, '\1[FILTERED]')
     elsif CALLBACK_PATH_RE.match?(path) && !env["QUERY_STRING"].to_s.empty?
       masked["QUERY_STRING"] = "[FILTERED]"
     end

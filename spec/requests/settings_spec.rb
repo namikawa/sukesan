@@ -3,6 +3,12 @@
 RSpec.describe "設定保存" do
   before { login_admin! }
 
+  it "委任設定が発行済みの専用キーにも適用されることを表示する" do
+    get "/settings"
+
+    expect(last_response.body).to include("委任設定は、発行済みの日程調整専用キーすべてに適用されます。")
+  end
+
   describe "POST /settings（営業時間・昼休憩）" do
     let(:valid) do
       {
@@ -35,6 +41,29 @@ RSpec.describe "設定保存" do
       expect(last_response.status).to eq(302)
       expect(TokenStore).to have_received(:clear)
       expect(a_request(:post, "https://oauth2.googleapis.com/revoke")).to have_been_made
+    end
+
+    it "連携情報がすでになくても解除を完了する" do
+      post "/settings/google/disconnect", authenticity_token: csrf_token
+      follow_redirect!
+
+      expect(last_response.body).to include("Google 連携を解除しました。")
+    end
+
+    it "連携情報を削除できないときは設定画面に警告を返して解除成功を記録しない" do
+      TokenStore.save("access_token" => "test-token", "expires_at" => 4_102_444_800)
+      stub_request(:post, "https://oauth2.googleapis.com/revoke").to_timeout
+      allow(File).to receive(:unlink).and_call_original
+      allow(File).to receive(:unlink).with(TestEnvironment::TOKEN_PATHS.fetch(:google)).and_raise(Errno::EACCES)
+      allow(AuditLog).to receive(:record)
+
+      post "/settings/google/disconnect", authenticity_token: csrf_token
+      follow_redirect!
+
+      expect(last_response.body).to include("Google 連携情報を削除できませんでした。")
+      expect(last_response.body).not_to include("Google 連携を解除しました。")
+      expect(AuditLog).not_to have_received(:record).with(:oauth_disconnect, ip: anything, target: "google")
+      expect(TokenStore.load).to include("access_token" => "test-token")
     end
   end
 end

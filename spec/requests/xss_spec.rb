@@ -10,7 +10,7 @@ RSpec.describe "XSS（出力の自動エスケープ）" do
 
   before do
     # Google 連携済みにして調整画面にフォームを描画させる（API 呼び出しは発生しない範囲で検証）。
-    allow(TokenStore).to receive(:load).and_return({ "access_token" => "fake", "expires_at" => 4_102_444_800 })
+    TokenStore.save("access_token" => "fake", "expires_at" => 4_102_444_800)
     allow(SettingsStore).to receive(:load).and_return(settings)
   end
 
@@ -57,6 +57,7 @@ RSpec.describe "XSS（出力の自動エスケープ）" do
   end
 
   it "Outlook 由来の件名・場所が /sync の差分一覧でエスケープされる" do
+    TokenStore.save({ "access_token" => "fake", "expires_at" => 4_102_444_800 }, :microsoft)
     evil = "<script>alert(3)</script>"
     outlook_event = {
       "id" => "ev1", "subject" => evil, "location" => { "displayName" => evil },

@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative "../lib/scheduling_policy"
+
 # 設定フォームの入力整形・検証ヘルパ。
 module SettingsParamsHelpers
   def valid_hhmm?(value)
@@ -34,5 +36,36 @@ module SettingsParamsHelpers
   def lunch_valid?(values)
     valid_hhmm?(values[:lunch_start]) && valid_hhmm?(values[:lunch_end]) &&
       values[:lunch_start] < values[:lunch_end] && values[:lunch_minutes] >= 0
+  end
+
+  def scheduling_policy_params
+    fields = SchedulingPolicy::BOOLEAN_FIELDS
+    switches = params.slice(*fields)
+    return unless switches.values.all?("1")
+
+    booleans = fields.to_h { |field| [field, switches.key?(field)] }
+    durations = scheduling_durations_param
+    terms = scheduling_leave_terms_param
+    return unless durations && terms
+
+    values = booleans.merge("durations" => durations, "leave_terms" => terms)
+    values if SchedulingPolicy.new(SchedulingPolicy::FIELD => values).valid?
+  end
+
+  def scheduling_durations_param
+    input = params["durations"]
+    return unless input.is_a?(String) && input.valid_encoding?
+
+    minutes = input.strip.split(/[[:space:],、]+/)
+    return unless minutes.all? { |value| /\A[0-9]+\z/.match?(value) }
+
+    minutes.map(&:to_i).uniq.sort
+  end
+
+  def scheduling_leave_terms_param
+    input = params["leave_terms"]
+    return unless input.is_a?(String) && input.valid_encoding?
+
+    input.lines.map { |line| line.unicode_normalize(:nfkc).strip }.reject(&:empty?).uniq
   end
 end

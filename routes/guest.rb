@@ -35,7 +35,7 @@ get "/t/:token" do
     # 会議情報は「登録直後・本人セッション・当該 token」のときだけ表示する。
     completion = session[:completion]
     @completion = completion if completion && completion["token"] == @token
-    status 410
+    status @ticket_status == "unconfirmed" ? 503 : 410
     halt erb(:ticket_invalid)
   end
 
@@ -48,19 +48,11 @@ get "/t/:token" do
   # 検索（Google API 消費）が実際に走る時だけレート制限する。ページ表示だけでは消費しない。
   inputs_present = !@start_date.empty? && !@end_date.empty? && !@duration.empty?
   if google_connected? && inputs_present
-    if !SEARCH_LIMITER.allow?(client_ip)
+    if SEARCH_LIMITER.allow?(client_ip)
+      search_guest_availability
+    else
       status 429
       @flash = "空き時間の検索が多すぎます。しばらく時間をおいてから再度お試しください。"
-    elsif (google_access = google_token).nil?
-      # refresh 失敗など連携トークンが使えない場合は 500 にせず案内を返す（復旧は管理者の再連携で行う）。
-      @flash = "現在カレンダーとの連携に問題があるため検索できません。管理者にお問い合わせください。"
-    else
-      result = availability_search(@settings, google_access).search(
-        start_date: @start_date, end_date: @end_date, duration_minutes: @duration.to_i
-      )
-      @searched = true # 候補一覧（0 件時の案内を含む）を描画するかの画面用フラグ
-      @capped = result.capped
-      @results = result.days
     end
   end
 
@@ -114,8 +106,6 @@ post "/schedule" do
     redirect_with_alert!(token, error)
   end
 
-  event_attendees = attendees_with_admin(attendees)
-
   ticket_attrs = booking_ticket_attrs(requester: requester, title: title, starts_at: starts_at,
                                       ends_at: ends_at, attendees: attendees)
 
@@ -129,14 +119,15 @@ post "/schedule" do
   )
 
   # 連携トークンが使えない（refresh 失敗など）場合は、チケットを消費する前に案内を返す。
-  google_access = google_token
+  google_access, connection_id, admin_email = booking_google_connection
   redirect_with_alert!(token, "現在カレンダーとの連携に問題があるため登録できません。管理者にお問い合わせください。") if google_access.nil?
 
   # 予約の中核トランザクション（空き再確認→token 消費→Google 登録→失敗時ロールバック）は
   # BookingService に委譲する。HTTP ステータスへの写像だけルート側で行う。
-  result = booking_service(google_access).call(
+  result = booking_service(google_access, connection_id: connection_id).call(
     token: token, event: event, ticket_attrs: ticket_attrs,
-    attendees: event_attendees, request_meet: request_meet, send_invites: send_invites,
+    attendees: attendees_with_admin(attendees, admin_email: admin_email),
+    request_meet: request_meet, send_invites: send_invites,
     private_event: private_event
   )
 
@@ -145,6 +136,10 @@ post "/schedule" do
     redirect_with_alert!(token, "選択した時間帯は予約できません。お手数ですが再度空き時間をチェックしてください。")
   when :ticket_used
     redirect_with_alert!(token, "この URL は既に使用されています。")
+  when :unconfirmed
+    redirect_with_alert!(token, "登録結果を確認できません。管理者にお問い合わせください。")
+  when :connection_changed
+    redirect_with_alert!(token, "Google 連携を確認できません。もう一度お試しください。")
   # :idempotency_conflict はゲスト経路（token 由来の event id）では返らないが、
   # フォールスルーで成功扱いにしない（fail-open を防ぐ防御）。
   when :api_failure, :idempotency_conflict
@@ -193,21 +188,25 @@ post "/hold" do
     AvailabilitySearch.too_soon?(s)
   end
 
-  google_access = google_token
+  google_access, connection_id = booking_google_connection
   redirect_with_alert!(token, "現在カレンダーとの連携に問題があるため仮押さえできません。管理者にお問い合わせください。") if google_access.nil?
 
   # ホルダーキー: 決定・削除の操作をこのブラウザに限定するための第二要素（チケットとセッションの両方へ保存）。
   holder_key = SecureRandom.urlsafe_base64(32)
   private_event = params[:private_event].to_s == "1" # チェック値は "1" のみ true
-  result = hold_service(google_access).hold(token: token, requester: requester, title: title,
-                                            slots: slots, holder_key: holder_key,
-                                            private_event: private_event)
+  service = hold_service(google_access, connection_id: connection_id)
+  result = service.hold(token: token, requester: requester, title: title, slots: slots, holder_key: holder_key,
+                        private_event: private_event)
 
   case result.status
   when :slot_taken
     redirect_with_alert!(token, "選択した時間帯は予約できなくなりました。再度空き時間をチェックしてください。")
   when :ticket_used
     redirect_with_alert!(token, "この URL は既に使用されています。")
+  when :unconfirmed
+    redirect_with_alert!(token, "仮押さえの結果を確認できません。管理者にお問い合わせください。")
+  when :connection_changed
+    redirect_with_alert!(token, "Google 連携を確認できません。もう一度お試しください。")
   when :api_failure
     redirect_with_alert!(token, "仮押さえに失敗しました。お手数ですが、もう一度お試しください。")
   end
@@ -245,12 +244,12 @@ post "/hold/confirm" do
     redirect_with_alert!(token, error)
   end
 
-  google_access = hold_google_token!(token)
+  google_access, connection_id, admin_email = hold_google_connection!(token)
 
-  event_attendees = attendees_with_admin(attendees)
-  result = hold_service(google_access).confirm(token: token, slot_start: slot_start,
-                                               attendees: event_attendees, video_url: video_url,
-                                               request_meet: request_meet, send_invites: send_invites)
+  event_attendees = attendees_with_admin(attendees, admin_email: admin_email)
+  service = hold_service(google_access, connection_id: connection_id)
+  result = service.confirm(token: token, slot_start: slot_start, attendees: event_attendees, video_url: video_url,
+                           request_meet: request_meet, send_invites: send_invites)
   # いずれも決定は行われていないため、監査・通知・完了表示はしない（:slot_taken / :api_failure は held のまま）。
   case result.status
   when :not_held
@@ -260,6 +259,10 @@ post "/hold/confirm" do
                                 "別の日程を選ぶか、この日程を削除してください。")
   when :api_failure
     redirect_with_alert!(token, "決定に失敗しました。お手数ですが、もう一度お試しください。")
+  when :unconfirmed
+    redirect_with_alert!(token, "決定結果を確認できません。管理者にお問い合わせください。")
+  when :calendar_mismatch
+    redirect_with_alert!(token, "仮押さえを作成した Google カレンダーで予定を確認するよう、管理者にお問い合わせください。")
   end
 
   forget_holder!(token)
@@ -280,9 +283,10 @@ post "/hold/delete" do
   token = params[:token].to_s
   held_ticket_for_holder!(token) # 前提（仮押さえ中・ホルダー）の確認のみ。削除後の残件は下で取り直す
 
-  google_access = hold_google_token!(token)
+  google_access, connection_id = hold_google_connection!(token)
 
-  result = hold_service(google_access).remove(token: token, slot_start: params[:slot].to_s)
+  service = hold_service(google_access, connection_id: connection_id)
+  result = service.remove(token: token, slot_start: params[:slot].to_s)
   redirect_with_alert!(token, "該当の仮押さえが見つかりません。画面を再読み込みしてください。") if result.status == :not_held
 
   AuditLog.record(:hold_deleted, ip: client_ip, target: audit_ticket_id(token))
@@ -302,9 +306,9 @@ post "/hold/cancel" do
   token = params[:token].to_s
   ticket = held_ticket_for_holder!(token)
 
-  google_access = hold_google_token!(token)
+  google_access, connection_id = hold_google_connection!(token)
 
-  result = hold_service(google_access).cancel(token: token)
+  result = hold_service(google_access, connection_id: connection_id).cancel(token: token)
   redirect_with_alert!(token, "この操作は完了済みか、期限切れです。画面を再読み込みしてください。") if result.status == :not_held
 
   forget_holder!(token)

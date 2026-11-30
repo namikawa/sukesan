@@ -20,7 +20,7 @@ RSpec.describe "他システム向け API /api/v1/bookings" do
   end
 
   before do
-    allow(TokenStore).to receive(:load).and_return(token_hash)
+    TokenStore.save(token_hash)
     allow(SettingsStore).to receive(:load).and_return(settings)
     stub_request(:get, events_url)
       .to_return(status: 200, body: { "items" => [] }.to_json, headers: { "Content-Type" => "application/json" })
@@ -306,7 +306,7 @@ RSpec.describe "他システム向け API /api/v1/bookings" do
     end
 
     it "未連携なら 503（provider_not_connected）で、チケットを発行しない" do
-      allow(TokenStore).to receive(:load).and_return(nil)
+      TokenStore.clear
       create = stub_create
       post_booking
 
@@ -564,6 +564,48 @@ RSpec.describe "他システム向け API /api/v1/bookings" do
       expect(a_request(:delete, event_url(event_id)).with(query: { "sendUpdates" => "none" })).to have_been_made
     end
 
+    it "再連携後は新しいカレンダーへ削除を送らず、元のカレンダーでの確認を案内する" do
+      id = create_booking!
+      expect(stored_ticket["calendar_connection_id"]).to eq(TokenStore.load!["scheduling_connection_id"])
+      TokenStore.save(token_hash.merge("access_token" => "another-account", "scheduling_connection_id" => "another-id"))
+      removed = stub_delete(status: 404)
+
+      post_cancel(id, { "notify_attendees" => true })
+
+      expect(last_response.status).to eq(200)
+      expect(JSON.parse(last_response.body)).to include("status" => "cancelled", "event_deleted" => false,
+                                                        "message" => a_string_including("元の Google カレンダー"))
+      expect(removed).not_to have_been_requested
+    end
+
+    it "旧予約の元の連携を特定できなければ現在のカレンダーで削除しない" do
+      token = TicketStore.create
+      TicketStore.use!(token, attrs: { "event_id" => "sukesanlegacy" })
+      removed = stub_delete
+
+      post_cancel(api_id(token))
+
+      expect(last_response.status).to eq(200)
+      expect(JSON.parse(last_response.body)).to include("status" => "cancelled", "event_deleted" => false)
+      expect(removed).not_to have_been_requested
+    end
+
+    it "ゲストの新規予約は作成した連携で削除できる" do
+      stub_create
+      token = TicketStore.create
+      post "/schedule", authenticity_token: csrf_token, token: token, requester: "山田", title: "打合せ",
+                        slot: slot.values.join("/")
+      ticket = TicketStore.find(token)
+      expect(ticket["calendar_connection_id"]).to eq(TokenStore.load!["scheduling_connection_id"])
+      removed = stub_delete
+
+      post_cancel(api_id(token))
+
+      expect(last_response.status).to eq(200)
+      expect(JSON.parse(last_response.body)).to include("status" => "cancelled", "event_deleted" => true)
+      expect(removed).to have_been_requested.once
+    end
+
     it "チケットを cancelled にし、取消日時と登録内容を残す（一覧 API でも cancelled で並ぶ）" do
       id = create_booking!
       stub_delete
@@ -617,6 +659,7 @@ RSpec.describe "他システム向け API /api/v1/bookings" do
 
       ticket = TicketStore.find(token)
       expect(TicketStore.status(ticket)).to eq("used")
+      expect(ticket["calendar_connection_id"]).to eq(TokenStore.load!["scheduling_connection_id"])
       expect(ticket["event_id"]).to match(/\Asukesan[0-9a-f]{40}\z/) # 決定したイベントの ID を保存している
 
       post_cancel(api_id(token))
@@ -630,12 +673,13 @@ RSpec.describe "他システム向け API /api/v1/bookings" do
     # 遷移の探索範囲（SEARCH_WEEKS＝3 週）より古くても、一覧（直近 30 日）に並ぶ予約は取り消せる
     # （「詳細は見えるのに取消だけ 409」という食い違いを作らない）。
     it "4 週間前に登録した予約も取り消せる（一覧に並ぶ範囲は取消の対象）" do
+      TokenStore.save(token_hash.merge("scheduling_connection_id" => "original-account"))
       created = Time.now - (28 * 86_400)
       token = TicketStore.create(now: created)
       TicketStore.use!(token, now: created,
                               attrs: { "requester" => "山田", "title" => "打合せ",
                                        "slot_start" => slot["starts_at"], "slot_end" => slot["ends_at"],
-                                       "event_id" => "sukesanold" })
+                                       "event_id" => "sukesanold", "calendar_connection_id" => "original-account" })
       stub_delete
       post_cancel(api_id(token))
 
@@ -688,7 +732,7 @@ RSpec.describe "他システム向け API /api/v1/bookings" do
 
     it "未連携なら 503 で、チケットは used のまま（予定を消せないのに遷移だけ進めない）" do
       id = create_booking!
-      allow(TokenStore).to receive(:load).and_return(nil)
+      TokenStore.clear
       delete_stub = stub_delete
       post_cancel(id)
 

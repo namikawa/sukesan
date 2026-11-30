@@ -26,11 +26,21 @@ module TicketTransitions
 
   def reactivate(ticket)
     return nil unless REACTIVATABLE_FROM.include?(ticket["status"])
+    return nil if TicketStatus.scheduling?(ticket)
 
     updated = ticket.except("status", "used_at", "requester", "title", "slot_start", "slot_end",
-                            "attendees", "event_id", "idempotency_key", "holds", "held_at", "holder_key")
+                            "attendees", "event_id", "idempotency_key", "holds", "held_at", "holder_key",
+                            "calendar_connection_id", "calendar_operation_id", "calendar_operation_confirmed")
                     .merge("status" => "active")
     [updated, true]
+  end
+
+  def confirm_calendar_operation(ticket, operation_id)
+    return unless TicketStatus.calendar_unconfirmed?(ticket) && ticket["calendar_operation_id"] == operation_id
+
+    confirmed = ticket.merge("calendar_operation_confirmed" => true)
+    confirmed.delete("holds") if confirmed["status"] == "used"
+    [confirmed, true]
   end
 
   # 確定済み予約の取消: used → cancelled。取り消せるのは event_id を保存しているチケットだけで、
@@ -40,7 +50,68 @@ module TicketTransitions
   def cancel_booking(ticket, now:)
     return nil unless TicketStatus.status(ticket, now: now) == "used" && !ticket["event_id"].to_s.empty?
 
-    [ticket.merge("status" => "cancelled", "cancelled_at" => now.iso8601), ticket]
+    cancelled = ticket.merge("status" => "cancelled", "cancelled_at" => now.iso8601)
+    cancelled["google_deleted"] = false if TicketStatus.scheduling?(ticket)
+    [cancelled, ticket]
+  end
+
+  def create_scheduling(token, attrs:, now:)
+    attrs.except("attempted_at").merge(
+      "token" => token, "created_at" => now.iso8601, "status" => "scheduling_query", "scheduling" => true
+    )
+  end
+
+  SCHEDULING_TRANSITIONS = {
+    "scheduling_query" => %w[scheduling_pending scheduling_rejected scheduling_linked].freeze,
+    "scheduling_pending" => %w[used scheduling_rejected].freeze
+  }.freeze
+
+  def remember_scheduling_reference(ticket, fingerprint:, reference:)
+    return unless ticket["status"] == "scheduling_query"
+
+    references = ticket.fetch("scheduling_pending_references", {})
+    return [ticket, true] unless scheduling_reference_needed?(references, fingerprint, reference)
+
+    [ticket.merge("scheduling_pending_references" => references.merge(fingerprint => reference)), true]
+  end
+
+  def scheduling_reference_needed?(references, fingerprint, reference)
+    !references.key?(fingerprint) || references[fingerprint] == reference.fetch("token")
+  end
+
+  def update_scheduling(ticket, from:, attrs:, now:)
+    return nil unless ticket["status"] == from
+    return confirm_scheduling_deletion(ticket, attrs) if from == "cancelled"
+
+    target = attrs["status"]
+    return nil unless SCHEDULING_TRANSITIONS.fetch(from, []).include?(target)
+
+    update_scheduling_record(ticket.except("scheduling_pending_references"), attrs, now)
+  end
+
+  def update_scheduling_record(ticket, attrs, now)
+    return link_scheduling(ticket, attrs) if attrs["status"] == "scheduling_linked"
+
+    updated = ticket.merge(attrs.except("token", "scheduling", "created_at", "attempted_at", "used_at"))
+    updated["attempted_at"] = now.iso8601 if ticket["status"] == "scheduling_query"
+    updated["used_at"] = now.iso8601 if attrs["status"] == "used"
+    [updated, true]
+  end
+
+  def link_scheduling(ticket, attrs)
+    link = attrs.slice("status", "scheduling_linked_token", "scheduling_intent", "attempted_at",
+                       "scheduling_link_outside_search")
+    linked = ticket.merge(link)
+    # 原本が期限切れでも、別依頼として再送されないよう同じ期限の記録を残す。
+    TicketStatus.scheduling_expires_at(linked)
+    [linked, true]
+  end
+
+  def confirm_scheduling_deletion(ticket, attrs)
+    return nil unless attrs["status"] == "cancelled" && attrs["google_deleted"] == true
+    return nil if ticket["google_deleted"] == true
+
+    [ticket.merge("google_deleted" => true), true]
   end
 
   # 仮押さえ: active → held。attrs には requester/title/holds/holder_key を渡す。
@@ -62,6 +133,8 @@ module TicketTransitions
                     .merge("status" => "used", "used_at" => now.iso8601,
                            "slot_start" => chosen["slot_start"], "slot_end" => chosen["slot_end"],
                            "event_id" => chosen["event_id"])
+    # 決定と残りの候補の処理を確認するまでは、元の仮押さえ枠も空き判定に使う。
+    updated["holds"] = ticket["holds"] if TicketStatus.calendar_unconfirmed?(updated)
     [updated, ticket["holds"]]
   end
 

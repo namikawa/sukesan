@@ -19,7 +19,7 @@ require_relative "../ticket_transitions"
 # Atomic に行うため、同一チケットの二重使用・二重決定はロック無しで防げる（flock 不要）。
 # 遷移の内容判定・組み立ては TicketTransitions（純粋ロジック）に委譲する。
 # 物理削除は Firestore の TTL ポリシー（purge_at）に委ねる。
-class FirestoreTicketStore
+class FirestoreTicketStore # rubocop:disable Metrics/ClassLength
   COLLECTION = "tickets"
   DISPLAY_DAYS = 30 # 管理画面の一覧対象（直近 30 日）
   PURGE_DAYS = 42   # Firestore TTL ポリシー（purge_at）で物理削除するまでの保持日数（6 週間。file の KEEP_WEEKS=6 と整合）
@@ -47,15 +47,64 @@ class FirestoreTicketStore
   end
 
   # now: はファイルバックエンドとのインターフェース対称性のための引数（Firestore は doc id 直引きで不要）。
-  def find(token, now: Time.now) # rubocop:disable Lint/UnusedMethodArgument
-    decode(doc(token).get)
+  def find(token, now: Time.now, strict: false) # rubocop:disable Lint/UnusedMethodArgument
+    ticket = decode(doc(token).get, strict: strict)
+    ticket if ticket && TicketStatus.guest_ticket?(ticket)
   end
 
   # 直近 DISPLAY_DAYS 日に発行されたチケットを新しい順で返す（管理画面の一覧用）。
-  def all(now: Time.now)
+  def all(now: Time.now, strict: false)
     cutoff = now - (DISPLAY_DAYS * 86_400)
-    @col.where("created_at_ts", ">=", cutoff).order("created_at_ts", :desc).get
-        .filter_map { |snapshot| decode(snapshot) }
+    @col.where("created_at_ts", ">=", cutoff).order("created_at_ts", :desc).get.filter_map do |snapshot|
+      ticket = decode(snapshot, strict: strict)
+      ticket if ticket && TicketStatus.listed?(ticket)
+    end
+  end
+
+  def tickets_for_api_id(now:, cutoff:) # rubocop:disable Lint/UnusedMethodArgument
+    # 照合には created_at_ts が欠けた文書も含める。操作対象の判定には一覧の時刻を渡す。
+    @col.get.map { |snapshot| [decode(snapshot, strict: true), snapshot[:created_at_ts]] }
+  end
+
+  def create_scheduling!(token, attrs:, now: Time.now)
+    ref = doc(token)
+    confirmed_transaction do |tx|
+      next false if tx.get(ref).exists?
+
+      ticket = TicketTransitions.create_scheduling(token, attrs: attrs, now: now)
+      tx.set(ref, fields(ticket))
+      true
+    end
+  end
+
+  def find_scheduling(token, now: Time.now, include_expired: false)
+    ticket = decode(doc(token).get, strict: true)
+    return unless ticket
+
+    deadline = TicketStatus.scheduling_expires_at(ticket, token: token)
+    ticket if include_expired || now < deadline
+  end
+
+  def update_scheduling!(token, from:, attrs:, now: Time.now)
+    apply_transition(token, strict: true, scheduling_now: now) do |ticket|
+      TicketTransitions.update_scheduling(ticket, from: from, attrs: attrs, now: now)
+    end || false
+  end
+
+  def remember_scheduling_reference!(token, fingerprint:, reference:, now: Time.now)
+    apply_transition(token, strict: true, scheduling_now: now) do |ticket|
+      TicketTransitions.remember_scheduling_reference(ticket, fingerprint: fingerprint, reference: reference)
+    end || false
+  end
+
+  def scheduling_pending(now: Time.now)
+    scheduling_records("scheduling_pending", now: now).sort_by { |ticket| ticket["attempted_at"] }.reverse
+  end
+
+  def scheduling_queries(now: Time.now) = scheduling_records("scheduling_query", now: now)
+
+  def pending_availability_candidates(now:) # rubocop:disable Lint/UnusedMethodArgument
+    @col.where("status", "in", %w[scheduling_pending unconfirmed]).get.map { |snapshot| decode(snapshot, strict: true) }
   end
 
   # 使用可能なら使用済みにして true。使えない場合は false。
@@ -68,9 +117,15 @@ class FirestoreTicketStore
     apply_transition(token) { |t| TicketTransitions.reactivate(t) } || false
   end
 
+  def confirm_calendar_operation!(token, operation_id, now: Time.now) # rubocop:disable Lint/UnusedMethodArgument
+    apply_transition(token, strict: true) do |ticket|
+      TicketTransitions.confirm_calendar_operation(ticket, operation_id)
+    end
+  end
+
   # 確定済み予約の取消（used → cancelled）。成功時は遷移前のチケットを返す（失敗は false）。
   def cancel_booking!(token, now: Time.now)
-    apply_transition(token) { |t| TicketTransitions.cancel_booking(t, now: now) } || false
+    apply_transition(token, strict: true) { |t| TicketTransitions.cancel_booking(t, now: now) } || false
   end
 
   # 仮押さえ（active → held）。attrs には requester/title/holds/holder_key を渡す。
@@ -102,6 +157,11 @@ class FirestoreTicketStore
 
   private
 
+  def scheduling_records(status, now:)
+    @col.where("status", "==", status).get.filter_map { |snapshot| decode(snapshot, strict: true) }
+        .select { |ticket| ticket["status"] == status && now < TicketStatus.scheduling_expires_at(ticket) }
+  end
+
   def doc(token) = @col.doc(doc_id(token))
 
   # 生 token を doc id（平文メタデータ）に出さないため、HMAC 化した値を doc id に使う。
@@ -110,40 +170,63 @@ class FirestoreTicketStore
   # 制御用の平文フィールド（クエリ・TTL 用）＋ PII を含む全体の暗号文。
   def fields(ticket)
     created = Time.iso8601(ticket["created_at"])
+    purge_at = if TicketStatus.scheduling?(ticket)
+                 TicketStatus.scheduling_expires_at(ticket)
+               else
+                 created + (PURGE_DAYS * 86_400)
+               end
     {
-      status: ticket["status"],
+      status: TicketStatus.calendar_unconfirmed?(ticket) ? "unconfirmed" : ticket["status"],
       created_at_ts: created,
-      purge_at: created + (PURGE_DAYS * 86_400), # Firestore TTL ポリシーの対象フィールド（6 週間で物理削除）
+      purge_at: purge_at,
       enc: @cipher.encrypt(JSON.generate(ticket))
     }
   end
 
-  def decode(snapshot)
+  def decode(snapshot, strict: false)
     return nil unless snapshot.exists?
 
     enc = snapshot[:enc]
-    return nil if enc.nil?
+    return nil if enc.nil? && !strict
 
-    JSON.parse(@cipher.decrypt(enc))
+    ticket = JSON.parse(@cipher.decrypt(enc))
+    raise ArgumentError, "invalid ticket" unless ticket.is_a?(Hash)
+
+    ticket
   rescue StandardError => e
+    raise TicketStatus::UnreadableSchedulingTicket, "日程調整の依頼記録を読み込めません", cause: nil if strict
+
     warn "[FirestoreTicketStore] 読み込み失敗: #{e.class}（無効として扱います）"
     nil
   end
 
   # 状態遷移を 1 トランザクションで Atomic に適用する。ブロックは TicketTransitions の規約
   # （[遷移後チケット, 戻り値] または nil）で応答し、nil（遷移不可）なら何も書かず nil を返す。
-  def apply_transition(token)
-    value = nil
-    @firestore.transaction do |tx|
-      value = nil # トランザクション再試行時に前回試行の値を持ち越さない
-      ticket = decode(tx.get(doc(token)))
+  def apply_transition(token, strict: false, scheduling_now: nil)
+    ref = doc(token)
+    confirmed_transaction do |tx|
+      ticket = decode(tx.get(ref), strict: strict)
       next if ticket.nil?
+      next if scheduling_now && scheduling_now >= TicketStatus.scheduling_expires_at(ticket, token: token)
 
       updated, value = yield(ticket)
       next if updated.nil?
 
-      tx.set(doc(token), fields(updated))
+      tx.set(ref, fields(updated))
+      value
     end
+  end
+
+  def confirmed_transaction
+    value = nil
+    completion_marker = Object.new
+    result = @firestore.transaction do |tx|
+      value = yield(tx)
+      completion_marker
+    end
+    # SDK の再試行後に nil が返る場合は、実際に保存されたか確認できない。
+    raise "Firestore ticket transaction completion could not be confirmed" unless result.equal?(completion_marker)
+
     value
   end
-end
+end # rubocop:enable Metrics/ClassLength

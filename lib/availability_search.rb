@@ -4,6 +4,7 @@ require "date"
 require "time"
 require "holiday_jp"
 require_relative "free_slot_finder"
+require_relative "pending_scheduling_slots"
 
 # 管理者カレンダーの空き時間検索ロジック。
 #
@@ -37,9 +38,10 @@ class AvailabilitySearch
   end
 
   # calendar_client は list_events(time_min:, time_max:) に応答するもの（例: GoogleCalendarClient）。
-  def initialize(settings:, calendar_client:)
+  def initialize(settings:, calendar_client:, pending_events: nil)
     @settings = settings
     @calendar_client = calendar_client
+    @pending_events = pending_events
   end
 
   # 期間（YYYY-MM-DD 文字列）と必要分数から、日付ごとの空き候補を返す。
@@ -47,7 +49,9 @@ class AvailabilitySearch
   def search(start_date:, end_date:, duration_minutes:, now: Time.now)
     return empty_result unless valid_duration?(duration_minutes)
 
-    dates, capped = business_dates_in_range(Date.iso8601(start_date.to_s), Date.iso8601(end_date.to_s))
+    start = Date.iso8601(start_date.to_s)
+    finish = Date.iso8601(end_date.to_s)
+    dates, capped = business_dates(start..finish)
     days = dates.empty? ? [] : slots_by_date(dates, duration_minutes, now)
     Result.new(capped: capped, days: days)
   rescue ArgumentError
@@ -60,18 +64,18 @@ class AvailabilitySearch
     return false if ends_at <= starts_at || self.class.too_soon?(starts_at, now: now)
 
     minutes = ((ends_at - starts_at) / 60).to_i
-    valid_duration?(minutes) && matches_candidate?(starts_at, ends_at, minutes)
+    valid_duration?(minutes) && matches_candidate?(starts_at, ends_at, minutes, now)
   end
 
   private
 
   # 送信枠が、サーバ側で再計算した当日の候補に（開始・終了が一致する形で）実在するか。
   # UI を迂回した祝日・非営業日の POST もここで弾く（予約・仮押さえの再検証で共有）。
-  def matches_candidate?(starts_at, ends_at, minutes)
+  def matches_candidate?(starts_at, ends_at, minutes, now)
     date = starts_at.getlocal.to_date
     return false unless self.class.business_day?(date, @settings["business_days"])
 
-    candidate_slots(date, minutes).any? do |slot|
+    candidate_slots(date, minutes, now).any? do |slot|
       slot.starts_at.to_i == starts_at.to_i && slot.ends_at.to_i == ends_at.to_i
     end
   end
@@ -89,24 +93,22 @@ class AvailabilitySearch
   # 開始日から営業日を最大 MAX_BUSINESS_DAYS 件まで集める。
   # 全範囲を走査せず、上限件数 +1 を見つけた時点で打ち切る（DoS 防止）。
   # 上限件数を超えた最初の営業日か、走査上限に達した次の日を未検索の初日として返す。
-  def business_dates_in_range(start_date, end_date)
+  def business_dates(candidate_dates)
     dates = []
-    date = start_date
-    scanned = 0
-    while date <= end_date && scanned < MAX_SCAN_DAYS
-      dates << date if self.class.business_day?(date, @settings["business_days"])
-      return [dates.first(MAX_BUSINESS_DAYS), true, date] if dates.size > MAX_BUSINESS_DAYS
+    candidate_dates.each_with_index do |date, index|
+      return [dates, false, date] if index == MAX_SCAN_DAYS
+      next unless self.class.business_day?(date, @settings["business_days"])
+      return [dates, true, date] if dates.size == MAX_BUSINESS_DAYS
 
-      date += 1
-      scanned += 1
+      dates << date
     end
-    [dates, false, date <= end_date ? date : nil]
+    [dates, false, nil]
   end
 
   # 範囲全体のイベントを 1 回で取得し、各日の空き候補を算出する（日ごとの API 呼び出しを避ける）。
   # 過去・直前すぎる枠（now + リードタイムより手前）は表示候補から除外する。
-  def slots_by_date(dates, duration_minutes, now)
-    events = fetch_events(dates.first, dates.last)
+  def slots_by_date(dates, duration_minutes, now, pending_events: pending_busy_events(now))
+    events = pending_events + fetch_events(dates.first, dates.last)
     dates.map do |date|
       slots = slots_on_date(date, duration_minutes, events)
       [date, slots.reject { |slot| self.class.too_soon?(slot.starts_at, now: now) }]
@@ -117,9 +119,11 @@ class AvailabilitySearch
     finder.find(date: date, duration_minutes: duration_minutes, busy_events: events)
   end
 
-  def candidate_slots(date, duration_minutes)
-    slots_on_date(date, duration_minutes, fetch_events(date, date))
+  def candidate_slots(date, duration_minutes, now)
+    slots_on_date(date, duration_minutes, pending_busy_events(now) + fetch_events(date, date))
   end
+
+  def pending_busy_events(now) = @pending_events ? @pending_events.call(now: now) : []
 
   def finder
     @finder ||= FreeSlotFinder.new(

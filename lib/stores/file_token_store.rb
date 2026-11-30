@@ -26,14 +26,20 @@ class FileTokenStore
   def with_lock(provider, &) = @locks.fetch(provider).synchronize(&)
 
   def load(provider = :google)
-    path = PATHS.fetch(provider)
-    return nil unless File.exist?(path)
-
-    JSON.parse(@cipher.decrypt(File.read(path)))
+    load!(provider)
   rescue StandardError => e
     # 復号・パース失敗時は未連携として扱う（fail-closed）。鍵ズレ等の調査用に種別とパスだけ残す
     # （内容・例外メッセージは秘密を含み得るため出さない）。
-    warn "[FileTokenStore] 読み込み失敗 #{path} (provider=#{provider}): #{e.class}（未連携として扱います）"
+    warn "[FileTokenStore] 読み込み失敗 (provider=#{provider}): #{e.class}（未連携として扱います）"
+    nil
+  end
+
+  def load!(provider = :google)
+    saved = JSON.parse(@cipher.decrypt(File.read(PATHS.fetch(provider))))
+    raise IOError, "invalid token record" unless saved.is_a?(Hash)
+
+    saved
+  rescue Errno::ENOENT
     nil
   end
 
@@ -48,6 +54,8 @@ class FileTokenStore
   end
 
   def clear(provider = :google)
-    FileUtils.rm_f(PATHS.fetch(provider))
+    File.unlink(PATHS.fetch(provider))
+  rescue Errno::ENOENT
+    nil
   end
 end

@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require_relative "../helpers/api_booking_cancellation"
+helpers ApiBookingCancellation
+
 # 他システム向け JSON API のルート定義（app.rb の末尾から読み込む）。応答の整形は ApiSerializers に委ねる。
 
 # --- 他システム向け API（/api/v1/…。同一マシン上の別システムから利用する JSON API） ---
@@ -30,9 +33,11 @@ before "/api/*" do
   api_error!(429, "rate_limited", "リクエストが多すぎます。しばらく時間をおいてください。") unless API_LIMITER.allow?(limit_key)
 
   if scheduling
-    unless request.get?
+    if request.post? && request.path_info == "/api/v1/scheduling/bookings"
+      api_error!(429, "rate_limited", "書き込みが多すぎます。") unless API_WRITE_LIMITER.allow?(limit_key)
+    elsif !request.get?
       AuditLog.record(:api_scope_denied, ip: remote_addr, target: @api_label)
-      api_error!(403, "insufficient_scope", "日程調整専用キーでは照会のみ利用できます。")
+      api_error!(403, "insufficient_scope", "日程調整専用キーではこの操作を利用できません。")
     end
     next
   end
@@ -86,11 +91,11 @@ get "/api/v1/availability" do
   end_date = api_date_param!(:end_date)
   duration_minutes = api_duration_param!(:duration_minutes)
 
-  google_access = api_google_token!
+  google_access, connection_id = api_booking_google_connection!
 
   settings = SettingsStore.load
   begin
-    result = availability_search(settings, google_access)
+    result = availability_search(settings, google_access, connection_id: connection_id)
              .search(start_date: start_date.to_s, end_date: end_date.to_s, duration_minutes: duration_minutes)
   rescue StandardError => e
     warn "[api] 空き候補の検索失敗: #{e.class}"
@@ -186,12 +191,12 @@ post "/api/v1/bookings" do
   idempotency_key = api_idempotency_key!
 
   # 同じ Idempotency-Key の予約が既にあれば、新規登録せず保存内容から応答する（リトライのリプレイ）。
-  if idempotency_key && (booked = find_booking_by_idempotency_key(idempotency_key))
-    halt 200, api_json(api_booking(booked, id: audit_ticket_id(booked["token"])))
-  end
+  replay = -> { idempotency_key && find_booking_by_idempotency_key(idempotency_key) }
+  booked = replay.call
+  api_replay_booking!(booked) if booked
 
   # 連携トークンが使えない（未連携・refresh 失敗）場合は、チケットを発行する前に返す。
-  google_access = api_google_token!
+  google_access, connection_id, admin_email = api_booking_google_connection!
 
   event = Event.new(source: "google", title: EventFormat.summary(title: title, requester: requester),
                     starts_at: starts_at, ends_at: ends_at, all_day: false,
@@ -204,17 +209,20 @@ post "/api/v1/bookings" do
 
   # 内部チケットを 1 枚発行し、そのまま消費する（API 経由の予約も既存の状態機械・一覧・revoke に載る）。
   token = TicketStore.create
-  result = booking_service(google_access).call(
+  result = booking_service(google_access, connection_id: connection_id).call(
     token: token, event: event, ticket_attrs: ticket_attrs,
-    attendees: attendees_with_admin(attendees), request_meet: request_meet,
+    attendees: attendees_with_admin(attendees, admin_email: admin_email), request_meet: request_meet,
     send_invites: send_invites, private_event: private_event,
-    event_id: idempotency_event_id(idempotency_key)
+    event_id: idempotency_event_id(idempotency_key), &replay
   )
+  api_calendar_operation_unconfirmed! if result.status == :unconfirmed
 
   unless result.status == :ok
     # 内部チケットは誰にも渡していないため、active に戻さず終端させる（一覧にゴミを残さない）。
     # 後始末のための無効化なので監査には残さない（記録するのは予約の成否）。
     TicketStore.revoke(token)
+    api_replay_booking!(result.ticket) if result.status == :replayed
+    api_calendar_connection_changed! if result.status == :connection_changed
     api_error!(409, "slot_taken", "この時間帯は登録できません。空き候補を取り直してください。") if result.status == :slot_taken
 
     AuditLog.record(:booking_failed, ip: remote_addr, target: "#{audit_ticket_id(token)} via=api:#{@api_label}")
@@ -240,36 +248,46 @@ end
 # Google から削除する。削除対象はチケット保存値のみで、クライアントから event id は受け取らない
 # （任意イベント削除への横展開を防ぐ既存原則）。
 post "/api/v1/bookings/:id/cancel" do
-  ticket = find_ticket_by_api_id(params[:id].to_s)
-  halt 404 if ticket.nil? # body は not_found ハンドラが JSON エンベロープで組み立てる
-
   body = api_json_body!
   # 参加者へのキャンセル通知は既定で送らない（招待メールを送った予約を取り消すときだけ opt-in）。
   notify_attendees = api_boolean_param!(body, "notify_attendees")
 
   # 予定を削除できない状態（未連携・refresh 失敗）でチケットだけ取消済みにしないよう、遷移の前に確認する。
-  google_access = api_google_token!
-
   # 遷移（used → cancelled）と予定の削除は BOOKING_LOCK 内でまとめて行う。予約の登録・仮押さえの決定は
   # ロック内で「チケット遷移 → Google 操作」を行うため、その途中に割り込むと取消した予定が作られ直す・
-  # 削除済みの予定へ patch するといった食い違いが起き得る。halt はロックの外で行う。
-  token = ticket["token"]
-  previous, event_deleted = BOOKING_LOCK.synchronize do
+  # 削除済みの予定へ patch するといった食い違いが起き得る。
+  previous, deletion = BOOKING_LOCK.synchronize do
+    ticket = find_ticket_by_api_id(params[:id].to_s)
+    halt 404 unless ticket
+    api_calendar_operation_unconfirmed! if TicketStatus.calendar_unconfirmed?(ticket)
+    google_access = cancellation_calendar!(ticket)
     # 受理されるのは event_id を保存した used のみ（未使用・仮押さえ中・終端・event_id 未保存は不受理）。
-    prev = TicketStore.cancel_booking!(token)
-    next [nil, false] unless prev.is_a?(Hash)
+    prev = store_booking_cancellation(ticket)
+    next [ticket, :storage_unconfirmed] if prev == :storage_unconfirmed
+    next [nil, nil] unless prev.is_a?(Hash)
 
-    [prev, delete_booking_event(google_access, prev["event_id"], notify_attendees: notify_attendees)]
+    deleted = cancel_calendar_event(prev, google_access, notify_attendees: notify_attendees)
+    [prev, deleted]
   end
   api_error!(409, "invalid_state", "この予約は取り消せる状態ではありません。") if previous.nil?
 
-  AuditLog.record(:booking_cancelled, ip: remote_addr, target: "#{audit_ticket_id(token)} via=api:#{@api_label}")
-  # 削除に失敗した予定はカレンダーに残るため、管理者が手動で消せるよう通知にも明記する。
-  note = event_deleted ? "" : "\n※カレンダーの予定を削除できませんでした（手動で削除してください）。"
+  id = audit_ticket_id(previous.fetch("token"))
+  target = "#{id} via=api:#{@api_label}"
+  cancellation_storage_error!(id, target) if deletion == :storage_unconfirmed
+  target += " deletion_recorded=false" if deletion == :deleted_unrecorded
+  AuditLog.record(:booking_cancelled, ip: remote_addr, target: target)
+  note = case deletion
+         when :unconfirmed then "\n※元の Google カレンダーで予定を確認し、残っている場合は手動で削除してください。"
+         when :deleted_unrecorded then "\n※カレンダーの予定は削除済みです。削除確認の保存に失敗しました。"
+         else ""
+         end
   notify_booking_cancelled(requester: previous["requester"], title: previous["title"], note: note,
                            via: @api_label,
                            slot_label: slack_slot_label(previous["slot_start"], previous["slot_end"]))
-  api_json("id" => audit_ticket_id(token), "status" => "cancelled", "event_deleted" => event_deleted)
+  result = { "id" => id, "status" => "cancelled", "event_deleted" => deletion != :unconfirmed }
+  result["message"] = note.delete_prefix("\n※") if deletion == :unconfirmed
+  result["deletion_recorded"] = false if deletion == :deleted_unrecorded
+  api_json(result)
 end
 
 # 複数の候補を [仮ブロック] として確保する（ゲストの仮押さえ POST /hold の API 版）。内部でチケットを
@@ -284,17 +302,19 @@ post "/api/v1/holds" do
   private_event = api_boolean_param!(body, "private_event")
 
   # 連携トークンが使えない（未連携・refresh 失敗）場合は、チケットを発行する前に返す。
-  google_access = api_google_token!
+  google_access, connection_id = api_booking_google_connection!
 
   token = TicketStore.create
-  result = hold_service(google_access).hold(token: token, requester: requester, title: title, slots: slots,
-                                            holder_key: SecureRandom.urlsafe_base64(32),
-                                            private_event: private_event)
+  service = hold_service(google_access, connection_id: connection_id)
+  result = service.hold(token: token, requester: requester, title: title, slots: slots,
+                        holder_key: SecureRandom.urlsafe_base64(32), private_event: private_event)
+  api_calendar_operation_unconfirmed! if result.status == :unconfirmed
   unless result.status == :ok
     # 失敗時のチケットは active のまま残る（:slot_taken は遷移前・:api_failure は HoldService が
     # reactivate! で巻き戻し済み）。誰にも渡していない内部チケットなので終端させる（一覧のゴミにしない）。
     # 後始末のための無効化なので監査には残さない（ゲストの仮押さえも失敗は記録しない）。
     TicketStore.revoke(token)
+    api_calendar_connection_changed! if result.status == :connection_changed
     api_error!(409, "slot_taken", "指定した時間帯は仮押さえできません。空き候補を取り直してください。") if result.status == :slot_taken
 
     # :api_failure（[仮ブロック] の作成失敗）。:ticket_used は発行直後のチケットのため通常起きない。
@@ -326,12 +346,17 @@ post "/api/v1/holds/:id/confirm" do
     api_error!(400, "invalid_params", error)
   end
 
-  google_access = api_google_token!
+  google_access, connection_id, admin_email = api_booking_google_connection!
 
   token = ticket["token"]
-  result = hold_service(google_access).confirm(token: token, slot_start: slot_start,
-                                               attendees: attendees_with_admin(attendees), video_url: video_url,
-                                               request_meet: request_meet, send_invites: send_invites)
+  service = hold_service(google_access, connection_id: connection_id)
+  result = service.confirm(token: token, slot_start: slot_start,
+                           attendees: attendees_with_admin(attendees, admin_email: admin_email), video_url: video_url,
+                           request_meet: request_meet, send_invites: send_invites)
+  api_calendar_operation_unconfirmed! if result.status == :unconfirmed
+  if result.status == :calendar_mismatch
+    api_error!(409, "calendar_connection_mismatch", "仮押さえを作成した Google カレンダーで予定を確認してください。")
+  end
   # 状態確認からロック取得までの間に他経路（ゲスト画面・別の API 呼び出し）で決定・取りやめが起きた場合。
   api_error!(409, "invalid_state", "この仮押さえは決定できる状態ではありません。") if result.status == :not_held
   # 選んだ候補の [仮ブロック] がカレンダー上で削除・移動されていた／その確認に失敗した（決定していない）。
@@ -351,10 +376,10 @@ post "/api/v1/holds/:id/slots/delete" do
   ticket = api_held_ticket!(params[:id].to_s)
   slot_start = api_hold_slot_param!(ticket, api_json_body!)
 
-  google_access = api_google_token!
+  google_access, connection_id = api_booking_google_connection!
 
   token = ticket["token"]
-  result = hold_service(google_access).remove(token: token, slot_start: slot_start)
+  result = hold_service(google_access, connection_id: connection_id).remove(token: token, slot_start: slot_start)
   api_error!(409, "invalid_state", "この仮押さえは操作できる状態ではありません。") if result.status == :not_held
 
   AuditLog.record(:hold_deleted, ip: remote_addr, target: "#{audit_ticket_id(token)} via=api:#{@api_label}")
@@ -370,10 +395,10 @@ end
 post "/api/v1/holds/:id/cancel" do
   ticket = api_held_ticket!(params[:id].to_s)
 
-  google_access = api_google_token!
+  google_access, connection_id = api_booking_google_connection!
 
   token = ticket["token"]
-  result = hold_service(google_access).cancel(token: token)
+  result = hold_service(google_access, connection_id: connection_id).cancel(token: token)
   api_error!(409, "invalid_state", "この仮押さえは取りやめられる状態ではありません。") if result.status == :not_held
 
   AuditLog.record(:hold_cancelled, ip: remote_addr, target: "#{audit_ticket_id(token)} via=api:#{@api_label}")

@@ -90,12 +90,20 @@ RSpec.shared_examples "OAuth 操作の競合" do
   # 先行操作がロックを持つ場合だけ、後続のロック待ちを通知する。
   # 旧ルートがロックしない場合は後続の完了を待ち、先行操作より先に保存・削除させる。
   def observe_oauth_locks
+    observe_booking_lock
     allow(store).to receive(:with_lock).and_wrap_original do |original, provider, &block|
       oauth_progress << true if waiting_oauth_second?
       original.call(provider) do
         oauth_lock_state[:first] = true if Thread.current[:oauth_role] == :first
         block.call
       end
+    end
+  end
+
+  def observe_booking_lock
+    allow(BOOKING_LOCK).to receive(:synchronize).and_wrap_original do |original, &block|
+      oauth_progress << true if waiting_oauth_second?
+      original.call(&block)
     end
   end
 

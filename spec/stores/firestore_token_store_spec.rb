@@ -19,6 +19,13 @@ RSpec.describe "FirestoreTokenStore", :firestore do
 
   it "未保存なら nil を返す" do
     expect(store.load).to be_nil
+    expect(store.load!).to be_nil
+  end
+
+  it "日程調整用の読み取りは壊れた記録を未連携と区別する" do
+    firestore.doc("tokens/google").set({ enc: cipher.encrypt("null") })
+    expect { store.load! }.to raise_error(IOError)
+    expect(store.load).to be_nil
   end
 
   it "保存したトークンを復号して読み戻す" do

@@ -27,7 +27,7 @@ RSpec.describe "予定作成 /schedule" do
   let(:token) { TicketStore.create }
 
   before do
-    allow(TokenStore).to receive(:load).and_return(token_hash)
+    TokenStore.save(token_hash)
     allow(SettingsStore).to receive(:load).and_return(settings)
     stub_request(:get, %r{googleapis\.com/calendar/v3/calendars/primary/events})
       .to_return(status: 200, body: { "items" => [] }.to_json, headers: { "Content-Type" => "application/json" })

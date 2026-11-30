@@ -4,16 +4,23 @@ require "date"
 require "json"
 require "net/http"
 require "uri"
+require "zlib"
 
 class SchedulingAvailabilityClient
   class ConfigurationError < StandardError; end
   class RequestError < StandardError; end
+  class RedirectError < RequestError; end
+  class BookingHTTPError < RequestError; end
 
   HOST = "127.0.0.1"
-  PATH = "/api/v1/scheduling/availability"
+  API_PATH = "/api/v1/scheduling"
   DATE_PATTERN = "[0-9]{4}-[0-9]{2}-[0-9]{2}"
+  REQUEST_ID_PATTERN = "availability_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
   KEY_PATTERN = /\A[0-9a-f]{64}(?:\r?\n)?\z/
   INVALID_RESPONSE = "SUKESAN API の空き検索結果を読み取れませんでした。"
+  REDIRECT_MESSAGE = "SUKESAN API がリダイレクトを返しました。接続方式とポートを確認してください。"
+  NETWORK_ERRORS = [SystemCallError, IOError, SocketError, Timeout::Error, OpenSSL::SSL::SSLError, Net::ProtocolError,
+                    Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError, Zlib::Error].freeze
   HTTP_ERRORS = {
     "401" => "日程調整専用キーを認証できませんでした。キーファイルと管理画面での発行状態を確認してください。",
     "404" => "日程調整の空き検索 API を利用できません。SUKESAN の版と日程調整専用キーの発行を確認してください。",
@@ -36,19 +43,38 @@ class SchedulingAvailabilityClient
   def search(start_date:, end_date:, duration_minutes:)
     validate_query(start_date, end_date, duration_minutes)
     query = URI.encode_www_form(start_date:, end_date:, duration_minutes:)
-    headers = {
-      "Accept" => "application/json",
-      "Authorization" => "Bearer #{@key}"
-    }
-    request = Net::HTTP::Get.new("#{PATH}?#{query}", headers)
-    http.request(request) { |response| return handle_response(response) }
-  rescue Net::ReadTimeout
-    raise RequestError, "ローカルの SUKESAN API の応答待ちがタイムアウトしました。"
-  rescue SystemCallError, IOError, SocketError, Timeout::Error, OpenSSL::SSL::SSLError, Net::ProtocolError
-    raise RequestError, "ローカルの SUKESAN API に接続できませんでした。"
+    request = Net::HTTP::Get.new("#{API_PATH}/availability?#{query}", request_headers)
+    send_request(request) { |response| handle_search_response(response) }
+  end
+
+  def lookup(request_id:)
+    raise RequestError unless request_id.match?(/\A#{REQUEST_ID_PATTERN}\z/)
+
+    request = Net::HTTP::Get.new("#{API_PATH}/requests/#{request_id}", request_headers)
+    send_request(request) { |response| handle_booking_response(response, %w[200]) }
+  end
+
+  def book(arguments)
+    request = Net::HTTP::Post.new("#{API_PATH}/bookings", request_headers.merge("Content-Type" => "application/json"))
+    request.body = JSON.generate(arguments)
+    send_request(request) { |response| handle_booking_response(response, %w[200 201]) }
   end
 
   private
+
+  def request_headers = { "Accept" => "application/json", "Authorization" => "Bearer #{@key}" }
+
+  def send_request(request)
+    http.request(request) do |response|
+      raise RedirectError, REDIRECT_MESSAGE if response.is_a?(Net::HTTPRedirection)
+
+      return yield(response)
+    end
+  rescue Net::ReadTimeout
+    raise RequestError, "ローカルの SUKESAN API の応答待ちがタイムアウトしました。", cause: nil
+  rescue *NETWORK_ERRORS
+    raise RequestError, "ローカルの SUKESAN API に接続できませんでした。", cause: nil
+  end
 
   def api_port(value)
     port = value.to_i if /\A[0-9]{1,5}\z/.match?(value)
@@ -115,23 +141,19 @@ class SchedulingAvailabilityClient
     connection.write_timeout = 3
     connection.read_timeout = @read_timeout
     connection.max_retries = 0
+    connection.ignore_eof = false
     connection.use_ssl = @scheme == "https"
     connection.verify_mode = OpenSSL::SSL::VERIFY_PEER
     connection.verify_hostname = true
     connection
   end
 
-  def handle_response(response)
-    case response
-    when Net::HTTPOK
-      project_result(JSON.parse(response.body))
-    when Net::HTTPRedirection
-      raise RequestError, "SUKESAN API がリダイレクトを返しました。接続方式とポートを確認してください。"
-    else
-      raise RequestError, HTTP_ERRORS.fetch(response.code, "SUKESAN API で空き時間を確認できませんでした。")
-    end
+  def handle_search_response(response)
+    return project_result(parse_json(response)) if response.is_a?(Net::HTTPOK)
+
+    raise RequestError, HTTP_ERRORS.fetch(response.code, "SUKESAN API で空き時間を確認できませんでした。")
   rescue JSON::ParserError, KeyError, TypeError
-    raise RequestError, INVALID_RESPONSE
+    raise RequestError, INVALID_RESPONSE, cause: nil
   end
 
   def project_result(data)
@@ -139,10 +161,30 @@ class SchedulingAvailabilityClient
 
     result = data.slice("request_id", "query_only", "reason", "duration_minutes")
     result["slots"] = data["slots"].map { |slot| project_object(slot, "starts_at", "ends_at", "priority") }
-    period = data.fetch("unsearched_period")
-    result["unsearched_period"] = period.nil? ? nil : project_object(period, "start_date", "end_date")
+    result["unsearched_period"] = project_period(data.fetch("unsearched_period"))
     result
   end
+
+  def handle_booking_response(response, codes)
+    raise BookingHTTPError, response.code unless codes.include?(response.code)
+
+    result = project_object(parse_json(response), "request_id", "status", "booking_id", "starts_at", "ends_at",
+                            "reason", "google_deleted", "unsearched_period")
+    raise RequestError if response.code == "201" && result["status"] != "confirmed"
+
+    result.merge(result.slice("unsearched_period").transform_values { |period| project_period(period) })
+  rescue JSON::ParserError, TypeError
+    raise RequestError, cause: nil
+  end
+
+  def parse_json(response)
+    body = String.new(response.body || "", encoding: Encoding::UTF_8)
+    raise JSON::ParserError unless body.valid_encoding?
+
+    JSON.parse(body)
+  end
+
+  def project_period(period) = period.nil? ? nil : project_object(period, "start_date", "end_date")
 
   def project_object(object, *keys)
     raise TypeError unless object.is_a?(Hash)

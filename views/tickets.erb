@@ -34,6 +34,23 @@
   <p class="block mt-2 is-size-7 has-text-grey">※ URL を発行するには、先に <a href="/settings">設定画面</a>で Google カレンダーと連携してください。</p>
 <% end %>
 
+<% if @pending_scheduling.nil? %>
+  <p class="notification is-warning">秘書の未確認依頼を読み込めません。再登録する前に元のカレンダーを確認してください。</p>
+<% elsif @pending_scheduling.any? %>
+  <section class="box mt-4">
+    <h2 class="title is-5">秘書の予約で結果を確認できていない依頼</h2>
+    <p>再登録する前に、元のカレンダーで次の日時を確認してください。</p>
+    <ul>
+      <% @pending_scheduling.each do |ticket| %>
+        <li>
+          <%= audit_ticket_id(ticket["token"]) %> · <%= format_slot_range(ticket["slot_start"], ticket["slot_end"]) %> ·
+          <%= ticket["requester"] %> / <%= ticket["title"] %>（結果照会期限 <%= scheduling_result_expires_label(ticket) %>）
+        </li>
+      <% end %>
+    </ul>
+  </section>
+<% end %>
+
 <% if @total > 0 %>
   <div class="box mt-4">
     <div class="level is-mobile mb-3">
@@ -73,14 +90,37 @@
           <%# held のまま期限切れ（status は expired）は [仮ブロック] が残り得るため、仮押さえ中と同じく %>
           <%# 残りの候補と無効化ボタンを出す（無効化で残ったイベントを削除する）。 %>
           <% expired_hold = TicketStore.expired_hold?(ticket) %>
+          <% scheduling = TicketStatus.scheduling?(ticket) %>
           <% field_id = "ticket-url-#{ticket["token"]}" %>
           <tr>
             <td><span class="tag <%= ticket_status_tag_class(st) %>"><%= ticket_status_label(ticket) %></span></td>
             <td class="is-size-7 has-text-grey"><%= format_iso(ticket["created_at"]) %></td>
-            <td class="is-size-7 has-text-grey"><%= ticket_expires_label(ticket) %></td>
+            <td class="is-size-7 has-text-grey">
+              <% if scheduling %>
+                結果照会期限 <%= scheduling_result_expires_label(ticket) %>
+              <% else %>
+                <%= ticket_expires_label(ticket) %>
+              <% end %>
+            </td>
             <td>
               <% if st == "active" %>
                 <input id="<%= field_id %>" class="input is-small" type="text" value="<%= ticket_url(ticket["token"]) %>" readonly>
+              <% elsif st == "unconfirmed" %>
+                <p class="is-size-7">
+                  <%= ticket["requester"] %> /「<%= ticket["title"] %>」
+                  <% if ticket["slot_start"] %>
+                    / <%= format_slot_range(ticket["slot_start"], ticket["slot_end"]) %>
+                  <% end %>
+                </p>
+                <% remaining_holds = Array(ticket["holds"]).reject { |hold| hold["slot_start"] == ticket["slot_start"] } %>
+                <% if remaining_holds.any? %>
+                  <ul class="is-size-7 hold-slot-list">
+                    <% remaining_holds.sort_by { |hold| hold["slot_start"] }.each do |hold| %>
+                      <li><%= format_slot_range(hold["slot_start"], hold["slot_end"]) %></li>
+                    <% end %>
+                  </ul>
+                <% end %>
+                <p class="is-size-7">元の Google カレンダーで予定を確認してください。</p>
               <%# 取消済みの予約（cancelled かつ日時あり）も登録内容を残して表示する。 %>
               <%# 仮押さえの全取りやめ（日時なし）は下の「—」に落ちる。 %>
               <% elsif st == "used" || (st == "cancelled" && ticket["slot_start"]) %>
@@ -93,6 +133,9 @@
                     （取消: <%= format_iso(ticket["cancelled_at"]) %>）
                   <% end %>
                 </span>
+                <% if scheduling && st == "cancelled" && ticket["google_deleted"] != true %>
+                  <p class="is-size-7">Google の予定削除は未確認です。元の Google カレンダーで予定を確認してください。</p>
+                <% end %>
               <% elsif st == "held" || expired_hold %>
                 <span class="is-size-7">
                   <%= ticket["requester"] %> /「<%= ticket["title"] %>」/

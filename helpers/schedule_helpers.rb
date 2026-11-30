@@ -31,8 +31,11 @@ module ScheduleHelpers
 
   # 空き時間検索サービスを、管理者の Google カレンダーに接続して組み立てる。
   # token は呼び出し側で取得済みのものを渡す（refresh 失敗＝nil のガードは呼び出し側の責務）。
-  def availability_search(settings, token)
-    AvailabilitySearch.new(settings: settings, calendar_client: GoogleCalendarClient.new(token))
+  def availability_search(settings, token, connection_id:)
+    AvailabilitySearch.new(
+      settings: settings, calendar_client: GoogleCalendarClient.new(token),
+      pending_events: ->(now:) { PendingSchedulingSlots.events(connection_id: connection_id, now: now) }
+    )
   end
 
   # 予約成立時にチケットへ保存する属性（TicketStore.use! に渡す）。任意項目（参加者）は入力があるときだけ持たせる。
@@ -46,13 +49,32 @@ module ScheduleHelpers
   end
 
   # 予約サービスを、管理者の Google カレンダーに接続して組み立てる（HoldHelpers#hold_service と対称）。
-  def booking_service(google_access)
+  def booking_service(google_access, connection_id:)
     BookingService.new(
       lock: BOOKING_LOCK,
-      availability: availability_search(SettingsStore.load, google_access),
+      availability: availability_search(SettingsStore.load, google_access, connection_id: connection_id),
       calendar_client: GoogleCalendarClient.new(google_access),
-      event_id_key: EVENT_ID_KEY
+      event_id_key: EVENT_ID_KEY,
+      connection_id: connection_id,
+      connection_valid: -> { booking_google_connection_current?(connection_id) }
     )
+  end
+
+  def search_guest_availability
+    google_access, connection_id = booking_google_connection
+    if google_access.nil?
+      @flash = "現在カレンダーとの連携に問題があるため検索できません。管理者にお問い合わせください。"
+      return
+    end
+
+    result = availability_search(@settings, google_access, connection_id: connection_id).search(
+      start_date: @start_date, end_date: @end_date, duration_minutes: @duration.to_i
+    )
+    @searched = true
+    @capped = result.capped
+    @results = result.days
+  rescue PendingSchedulingSlots::Unavailable
+    @flash = "空き時間を確認できません。しばらく時間をおいてから再度お試しください。"
   end
 
   # テキストエリアの入力を参加者メールアドレスの配列に分解する。
@@ -77,8 +99,8 @@ module ScheduleHelpers
 
   # 主催者（管理者自身）を参加者に含める。連携時に取得・保存したメールを先頭に足し、
   # 空要素と（大文字小文字を無視した）重複を除く。取得できていなければ依頼者入力分のみ。
-  def attendees_with_admin(attendees)
-    ([google_admin_email.to_s] + attendees).reject(&:empty?).uniq(&:downcase)
+  def attendees_with_admin(attendees, admin_email:)
+    ([admin_email.to_s] + attendees).reject(&:empty?).uniq(&:downcase)
   end
 
   def valid_email?(value)

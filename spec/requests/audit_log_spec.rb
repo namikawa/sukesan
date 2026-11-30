@@ -21,7 +21,7 @@ RSpec.describe "監査ログの記録" do
   end
 
   it "予約の成立を短縮 ID で記録する" do
-    allow(TokenStore).to receive(:load).and_return({ "access_token" => "fake", "expires_at" => 4_102_444_800 })
+    TokenStore.save("access_token" => "fake", "expires_at" => 4_102_444_800)
     result = BookingService::Result.new(status: :ok, meet_link: nil)
     allow(BookingService).to receive(:new).and_return(instance_double(BookingService, call: result))
     ticket = TicketStore.create

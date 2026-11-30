@@ -184,8 +184,63 @@
   <% end %>
 </div>
 
+<h2 class="title is-5 mt-6">日程調整の委任設定</h2>
+<form method="post" action="/settings/scheduling_policy" class="box">
+  <input type="hidden" name="authenticity_token" value="<%= csrf_token %>">
+  <p class="help mb-3">委任設定は、発行済みの日程調整専用キーすべてに適用されます。</p>
+  <div class="field">
+    <label class="checkbox">
+      <input type="checkbox" name="auto_confirm" value="1"
+             <%= "checked" if SCHEDULING_BOOKING_ENABLED && @scheduling_policy.auto_confirm? %>
+             <%= "disabled" unless SCHEDULING_BOOKING_ENABLED %>>
+      秘書による自動確定を許可する
+    </label>
+    <% if SCHEDULING_BOOKING_ENABLED %>
+      <p class="help">無効のときは、空き候補や予約結果の照会ができます。</p>
+    <% else %>
+      <p class="help">再起動後も使える暗号鍵を設定すると、自動確定を有効にできます。</p>
+    <% end %>
+  </div>
+  <div class="field">
+    <label class="checkbox">
+      <input type="checkbox" name="allow_attendees" value="1" <%= "checked" if @scheduling_policy.allow_attendees? %>>
+      参加者追加・招待を秘書に任せる
+    </label>
+  </div>
+  <div class="field">
+    <label class="label" for="scheduling-durations">自動確定を許す所要時間（分）</label>
+    <div class="control">
+      <input class="input" id="scheduling-durations" name="durations" type="text"
+             value="<%= @scheduling_policy.durations.join(", ") %>" aria-describedby="scheduling-durations-help">
+    </div>
+    <p class="help" id="scheduling-durations-help">15 分の正の倍数をカンマ区切りで入力してください。空欄なら所要時間の追加制限はありません。</p>
+  </div>
+  <div class="field">
+    <label class="checkbox">
+      <input type="checkbox" name="protect_lunch" value="1" <%= "checked" if @scheduling_policy.protect_lunch? %>>
+      昼休憩を守る
+    </label>
+  </div>
+  <div class="field">
+    <label class="checkbox">
+      <input type="checkbox" name="prefer_morning" value="1" <%= "checked" if @scheduling_policy.prefer_morning? %>>
+      午前を優先する
+    </label>
+    <p class="help">正午までに終了する候補を先に表示し、自動確定でも優先します。</p>
+  </div>
+  <div class="field">
+    <label class="label" for="scheduling-leave-terms">終日休暇とみなす追加の表記</label>
+    <div class="control">
+      <textarea class="textarea" id="scheduling-leave-terms" name="leave_terms" rows="3"
+                aria-describedby="scheduling-leave-terms-help"><%= @scheduling_policy.leave_terms.join("\n") %></textarea>
+    </div>
+    <p class="help" id="scheduling-leave-terms-help">予定名に使う休暇の呼び方を 1 行ずつ入力してください。</p>
+  </div>
+  <button type="submit" class="button is-primary">委任設定を保存</button>
+</form>
+
 <h2 class="title is-5 mt-6">日程調整専用キー</h2>
-<p class="block"><small>ローカルの MCP クライアントで日程調整の空き候補を照会するためのキーです。紛失したときは、該当するキーを削除して発行し直してください。</small></p>
+<p class="block"><small>ローカルの MCP クライアントから日程調整を行うためのキーです。紛失したときは、該当するキーを削除して発行し直してください。</small></p>
 
 <% if @new_scheduling_api_key %>
   <div class="notification is-warning">

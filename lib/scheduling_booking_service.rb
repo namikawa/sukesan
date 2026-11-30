@@ -1,0 +1,486 @@
+# frozen_string_literal: true
+
+require "json"
+require "securerandom"
+require_relative "booking_service"
+require_relative "masked_access_logger"
+require_relative "scheduling_availability_search"
+require_relative "scheduling_booking_event"
+
+# 単一の依頼記録に対する状態判定と書き込み順序をここで管理する。
+class SchedulingBookingService # rubocop:disable Metrics/ClassLength
+  class NotFound < StandardError; end
+  class StorageUnavailable < StandardError; end
+
+  STORED_REQUEST_ID_PATTERN = /\Aavailability_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}\z/
+  QUERY = "scheduling_query"
+  PENDING = "scheduling_pending"
+  REJECTED = "scheduling_rejected"
+  LINKED = "scheduling_linked"
+  LINK_TARGET_STATES = [PENDING, REJECTED, "used", "cancelled"].freeze
+  REQUEST_BINDING = %w[scheduling_key_id scheduling_connection_id scheduling_duration_minutes].freeze
+
+  def self.booking_id(request_id)
+    short_id(internal_token(request_id))
+  end
+
+  def self.internal_token(request_id)
+    OpenSSL::HMAC.hexdigest("SHA256", SCHEDULING_REQUEST_ID_KEY, request_id)
+  end
+
+  def self.short_id(token)
+    "~#{MaskedAccessLogger.token_short_id(LOG_TOKEN_ID_KEY, token)}"
+  end
+
+  def self.stored_request_id?(request_id)
+    request_id.is_a?(String) && request_id.ascii_only? && STORED_REQUEST_ID_PATTERN.match?(request_id)
+  end
+
+  # 呼び出し側は予約ロック内で最新のキー・設定・Google 連携を取得する。
+  def initialize(key_id:, settings:, calendar_client:, connection_id:, admin_email:, now: nil, on_confirmation: nil)
+    @key_id = key_id
+    @settings = settings
+    @policy = SchedulingPolicy.new(settings)
+    @calendar_client = calendar_client
+    @connection_id = connection_id
+    @admin_email = admin_email
+    @now = now
+    @on_confirmation = on_confirmation
+  end
+
+  def issue(start_date:, end_date:, duration_minutes:, slots:, booking_available: true)
+    return new_request_id(stored: false) unless SCHEDULING_BOOKING_ENABLED && booking_available
+
+    request_id = new_request_id(stored: true)
+    attrs = {
+      "scheduling_key_id" => @key_id, "scheduling_connection_id" => @connection_id,
+      "scheduling_start_date" => start_date.iso8601, "scheduling_end_date" => end_date.iso8601,
+      "scheduling_duration_minutes" => duration_minutes,
+      "scheduling_offered_starts" => slots.map { |slot| slot.starts_at.getutc.iso8601 }
+    }
+    save_request(request_id, attrs) ? request_id : new_request_id(stored: false)
+  end
+
+  def pending_events(now:) = PendingSchedulingSlots.events(connection_id: @connection_id, now: now)
+
+  def book(request_id:, intent:, &)
+    ticket = find_request(request_id)
+    return start_booking(ticket, intent, &) if ticket["status"] == QUERY
+
+    original_intent = comparable_intent(ticket["scheduling_intent"])
+    return outcome("conflict", "reason" => "content_mismatch") unless original_intent == comparable_intent(intent)
+
+    result_for(ticket)
+  rescue StorageUnavailable
+    outcome("unknown")
+  end
+
+  def lookup(request_id:)
+    result_for(find_request(request_id))
+  rescue StorageUnavailable
+    outcome("unknown")
+  end
+
+  private
+
+  def new_request_id(stored:)
+    uuid = SecureRandom.uuid
+    uuid[14] = "8" unless stored # 照会専用の UUID は保存先が利用可能になっても予約に使わない。
+    "availability_#{uuid}"
+  end
+
+  def save_request(request_id, attrs)
+    candidates = pending_references(attrs)
+    attrs["scheduling_pending_references"] = candidates unless candidates.empty?
+    TicketStore.create_scheduling!(self.class.internal_token(request_id), attrs: attrs, now: now)
+  rescue StorageUnavailable
+    false
+  rescue StandardError => e
+    warn "[SchedulingBookingService] 依頼の発行に失敗: #{e.class}"
+    false
+  end
+
+  def comparable_intent(intent)
+    intent&.merge("attendees" => intent.fetch("attendees").map(&:downcase))
+  end
+
+  def now = @now || Time.now
+
+  def calendar_client
+    @calendar_client = @calendar_client.call if @calendar_client.respond_to?(:call)
+    @calendar_client
+  rescue StandardError => e
+    warn "[SchedulingBookingService] Google 連携の取得失敗: #{e.class}"
+    @calendar_client = nil
+  end
+
+  def find_request(request_id)
+    raise NotFound unless SCHEDULING_BOOKING_ENABLED
+    raise NotFound unless self.class.stored_request_id?(request_id)
+
+    ticket = read_ticket(self.class.internal_token(request_id))
+    raise NotFound unless ticket && ticket["scheduling_key_id"] == @key_id
+
+    ticket
+  end
+
+  def read_ticket(token, **)
+    TicketStore.find_scheduling(token, now: now, **)
+  rescue StandardError => e
+    warn "[SchedulingBookingService] 依頼の読み込み失敗: #{e.class}"
+    raise StorageUnavailable, cause: nil
+  end
+
+  def transition(ticket, status, attrs = {})
+    token = ticket.fetch("token")
+    return unless TicketStore.update_scheduling!(token, from: ticket.fetch("status"),
+                                                        attrs: attrs.merge("status" => status), now: now)
+
+    ticket.merge(attrs, "status" => status)
+  rescue StandardError => e
+    warn "[SchedulingBookingService] 依頼の保存失敗: #{e.class}"
+    raise StorageUnavailable, cause: nil
+  end
+
+  def start_booking(ticket, intent, &)
+    original = matching_original(ticket, intent)
+    return link_to_original(ticket, intent, original) if original
+    return outcome("rejected", "reason" => "upstream_error") if @connection_id == :unavailable
+
+    reason = policy_rejection(ticket, intent)
+    return reject(ticket, intent, reason) if reason
+    return outcome("rejected", "reason" => "upstream_error") unless calendar_client
+
+    found = search_allowed(ticket, intent)
+    return outcome("rejected", "reason" => "upstream_error") unless found
+
+    unsearched = unsearched_period(found)
+    slot = current_slot(found.slots)
+    return reject(ticket, intent, "no_available_slot", unsearched) unless slot
+
+    submit_booking(ticket, intent, slot, unsearched, &)
+  end
+
+  # 発行時に未確認だった予約は、確定や取り消しが先に済んでも元の記録を参照する。
+  def pending_references(ticket)
+    pending_records(ticket).each_with_object({}) do |original, references|
+      digest = agreement_fingerprint(original.fetch("scheduling_intent"))
+      references[digest] ||= attempt_reference(original)
+    end
+  end
+
+  def matching_original(ticket, intent)
+    references = saved_references(ticket)
+    unless references.empty?
+      digest = agreement_fingerprint(intent)
+      return referenced_original(references.fetch(digest), ticket, intent) if references.key?(digest)
+    end
+
+    pending_records(ticket).find { |original| same_agreement?(original, ticket, intent) }
+  end
+
+  def saved_references(ticket)
+    references = ticket.fetch("scheduling_pending_references", {})
+    raise StorageUnavailable unless references.is_a?(Hash)
+
+    references
+  end
+
+  def attempt_reference(ticket) = ticket.slice("token", "attempted_at")
+
+  def pending_records(ticket)
+    TicketStore.scheduling_pending(now: now).select do |original|
+      original["status"] == PENDING && same_binding?(original, ticket)
+    end
+  rescue StandardError => e
+    warn "[SchedulingBookingService] 未確認の依頼の読み込み失敗: #{e.class}"
+    raise StorageUnavailable, cause: nil
+  end
+
+  def referenced_original(reference, ticket, intent)
+    return legacy_original(reference, ticket, intent) if reference.is_a?(String)
+
+    raise StorageUnavailable unless valid_attempt_reference?(reference, ticket)
+    return reference if attempt_expired?(reference)
+
+    original = read_ticket(reference.fetch("token"))
+    return reference if original.nil? && attempt_expired?(reference)
+
+    raise StorageUnavailable unless matching_attempt?(original, reference, ticket, intent)
+
+    original
+  end
+
+  def legacy_original(token, ticket, intent)
+    raise StorageUnavailable unless valid_reference_token?(token, ticket)
+
+    original = read_ticket(token, include_expired: true)
+    raise StorageUnavailable unless valid_original?(original, ticket, intent)
+
+    original
+  end
+
+  def valid_reference_token?(token, ticket)
+    token.is_a?(String) && /\A[0-9a-f]{64}\z/.match?(token) && token != ticket["token"]
+  end
+
+  def valid_attempt_reference?(reference, ticket)
+    reference.is_a?(Hash) && valid_reference_token?(reference["token"], ticket)
+  end
+
+  def matching_attempt?(original, reference, ticket, intent)
+    valid_original?(original, ticket, intent) && original["attempted_at"] == reference["attempted_at"]
+  end
+
+  def attempt_expired?(reference)
+    now >= TicketStatus.scheduling_result_expires_at(reference.fetch("attempted_at"))
+  rescue ArgumentError, KeyError
+    raise StorageUnavailable, cause: nil
+  end
+
+  # 別リクエストで確定する直前に、その時点までに発行された未送信の同じ用途の依頼へ参照を残す。
+  # 呼び出し側の共通ロックで発行と確定の順序を付ける。
+  def remember_pending_attempt(original)
+    checked_at = now
+    reference = attempt_reference(original)
+    fingerprint = agreement_fingerprint(original.fetch("scheduling_intent"))
+    TicketStore.scheduling_queries(now: checked_at).each do |query|
+      remember_reference(query, fingerprint, reference, checked_at) if same_binding?(original, query)
+    end
+  rescue StandardError => e
+    warn "[SchedulingBookingService] 未送信の依頼への参照保存失敗: #{e.class}"
+    raise StorageUnavailable, cause: nil
+  end
+
+  def remember_reference(query, fingerprint, reference, checked_at)
+    saved = saved_references(query)
+    return unless TicketTransitions.scheduling_reference_needed?(saved, fingerprint, reference)
+
+    updated = TicketStore.remember_scheduling_reference!(
+      query.fetch("token"), fingerprint: fingerprint, reference: reference, now: checked_at
+    )
+    raise StorageUnavailable unless updated
+  end
+
+  def valid_original?(original, ticket, intent)
+    original && LINK_TARGET_STATES.include?(original["status"]) && same_agreement?(original, ticket, intent)
+  end
+
+  def agreement_fingerprint(intent)
+    fields = comparable_intent(intent)
+    fields["windows"] = fields["windows"].map { |window| window.sort.to_h } if fields["windows"]
+    OpenSSL::HMAC.hexdigest("SHA256", SCHEDULING_REQUEST_ID_KEY, "intent:#{JSON.generate(fields.sort.to_h)}")
+  end
+
+  def same_binding?(original, ticket)
+    original.values_at(*REQUEST_BINDING) == ticket.values_at(*REQUEST_BINDING)
+  end
+
+  def same_agreement?(original, ticket, intent)
+    same_binding?(original, ticket) && comparable_intent(original["scheduling_intent"]) == comparable_intent(intent)
+  end
+
+  def link_to_original(ticket, intent, original)
+    attrs = { "scheduling_linked_token" => original.fetch("token"), "scheduling_intent" => intent,
+              "attempted_at" => original.fetch("attempted_at") }
+    unless attempt_expired?(original) || original_slot_in_search?(original, ticket)
+      attrs["scheduling_link_outside_search"] = true
+    end
+    linked = transition(ticket, LINKED, attrs)
+    return outcome("unknown") unless linked
+    raise NotFound if attempt_expired?(linked)
+
+    result_for(linked)
+  end
+
+  def original_slot_in_search?(original, ticket)
+    first = Date.iso8601(ticket.fetch("scheduling_start_date"))
+    last = Date.iso8601(ticket.fetch("scheduling_end_date")) + 1
+    starts_at, ends_at = original.values_at("slot_start", "slot_end").map { |value| Time.iso8601(value.to_s) }
+    raise ArgumentError unless starts_at < ends_at
+
+    local_day_start(first) <= starts_at && ends_at <= local_day_start(last)
+  rescue ArgumentError, KeyError
+    raise StorageUnavailable, cause: nil
+  end
+
+  def local_day_start(date) = Time.local(date.year, date.month, date.day)
+
+  def policy_rejection(ticket, intent)
+    return "booking_disabled" unless @policy.auto_confirm?
+    return "calendar_changed" unless same_connection?(ticket)
+    return "duration_not_allowed" unless @policy.duration_allowed?(ticket.fetch("scheduling_duration_minutes"))
+    return "attendees_not_allowed" if !@policy.allow_attendees? && !intent.fetch("attendees").empty?
+
+    "unoffered_slot" unless offered_starts?(ticket, intent)
+  end
+
+  def offered_starts?(ticket, intent)
+    (Array(intent["selected_starts"]) - ticket.fetch("scheduling_offered_starts")).empty?
+  end
+
+  def same_connection?(ticket)
+    @connection_id && ticket["scheduling_connection_id"] == @connection_id
+  end
+
+  def search_allowed(ticket, intent)
+    starts = intent["selected_starts"]&.map { |value| Time.iso8601(value) }
+    search = SchedulingAvailabilitySearch.new(
+      settings: @settings, calendar_client: calendar_client, pending_events: method(:pending_events)
+    )
+    search.search_allowed(
+      start_date: Date.iso8601(ticket.fetch("scheduling_start_date")),
+      end_date: Date.iso8601(ticket.fetch("scheduling_end_date")),
+      duration_minutes: ticket.fetch("scheduling_duration_minutes"),
+      allowed_starts: starts, allowed_windows: allowed_windows(intent), now: now
+    )
+  rescue StandardError => e
+    warn "[SchedulingBookingService] 空き枠の再検索失敗: #{e.class}"
+    nil
+  end
+
+  def allowed_windows(intent)
+    intent["windows"]&.map { |window| window.values_at("starts_at", "ends_at").map { |value| Time.iso8601(value) } }
+  end
+
+  def unsearched_period(found)
+    return unless found.unsearched_start_date
+
+    { "start_date" => found.unsearched_start_date.iso8601, "end_date" => found.unsearched_end_date.iso8601 }
+  end
+
+  def current_slot(slots)
+    checked_at = now
+    slots.find { |slot| !AvailabilitySearch.too_soon?(slot.starts_at, now: checked_at) }
+  end
+
+  def reject(ticket, intent, reason, unsearched = nil)
+    attrs = { "scheduling_intent" => intent, "scheduling_rejection_reason" => reason,
+              "scheduling_unsearched_period" => unsearched }
+    rejected = transition(ticket, REJECTED, attrs)
+    rejected ? result_for(rejected) : outcome("unknown")
+  end
+
+  def submit_booking(ticket, intent, slot, unsearched, &)
+    return outcome("rejected", "reason" => "request_expired") if expired?(ticket, now)
+
+    return outcome("unknown") unless transition(ticket, PENDING, pending_attrs(ticket, intent, slot, unsearched))
+
+    # 別の依頼へ残す参照には、ストアが記録した試行時刻を使う。
+    pending = read_ticket(ticket.fetch("token"))
+    return outcome("unknown") unless pending && pending["status"] == PENDING
+
+    reason = unsent_rejection(ticket, slot)
+    return reject(pending, intent, reason, unsearched) if reason
+
+    register_pending(pending, slot, &)
+  end
+
+  def unsent_rejection(ticket, slot)
+    checked_at = now
+    return "request_expired" if expired?(ticket, checked_at)
+
+    "no_available_slot" if AvailabilitySearch.too_soon?(slot.starts_at, now: checked_at)
+  end
+
+  def register_pending(pending, slot)
+    registration = SchedulingBookingEvent.new(@calendar_client, pending).register(slot)
+    if registration == :rejected
+      return reject(pending, pending["scheduling_intent"], "upstream_rejected", pending["scheduling_unsearched_period"])
+    end
+
+    confirmed = registration == :confirmed ? confirm(pending) : reconcile(pending)
+    return outcome("unknown") unless confirmed
+
+    yield confirmed if block_given?
+    booking_outcome("confirmed", confirmed)
+  end
+
+  def expired?(ticket, checked_at) = checked_at >= TicketStatus.scheduling_expires_at(ticket)
+
+  def pending_attrs(ticket, intent, slot, unsearched)
+    {
+      "scheduling_intent" => intent, "scheduling_unsearched_period" => unsearched,
+      "scheduling_admin_email" => @admin_email, "requester" => intent.fetch("requester_name"),
+      "title" => intent.fetch("title"), "attendees" => intent.fetch("attendees"),
+      "slot_start" => slot.starts_at.iso8601, "slot_end" => slot.ends_at.iso8601,
+      "event_id" => BookingService.event_id(EVENT_ID_KEY, "scheduling:#{ticket.fetch('token')}")
+    }
+  end
+
+  def reconcile(ticket)
+    return unless same_connection?(ticket) && calendar_client
+    return unless SchedulingBookingEvent.new(@calendar_client, ticket).registered?
+
+    confirm(ticket)
+  end
+
+  def confirm(ticket)
+    remember_pending_attempt(ticket)
+    confirmed = save_confirmation(ticket) || read_confirmed_attempt(ticket)
+    return unless confirmed
+
+    @on_confirmation&.call(self.class.short_id(ticket.fetch("token")))
+    confirmed
+  end
+
+  def save_confirmation(ticket)
+    transition(ticket, "used")
+  rescue StorageUnavailable
+    nil
+  end
+
+  # 確定の応答が不明なときは、予約ロック内で同じ試行の保存を確認する。
+  def read_confirmed_attempt(ticket)
+    saved = read_ticket(ticket.fetch("token"))
+    return unless saved && saved["status"] == "used"
+
+    identity = %w[token attempted_at event_id]
+    saved if saved.values_at(*identity) == ticket.values_at(*identity)
+  end
+
+  def result_for(ticket)
+    case ticket["status"]
+    when QUERY then outcome("no_record")
+    when PENDING
+      confirmed = reconcile(ticket)
+      confirmed ? booking_outcome("confirmed", confirmed) : outcome("unknown")
+    when REJECTED then outcome("rejected", "reason" => ticket["scheduling_rejection_reason"], **period_outcome(ticket))
+    when LINKED then linked_result(ticket)
+    when "used", "cancelled" then saved_booking_outcome(ticket)
+    else outcome("unknown")
+    end
+  end
+
+  def saved_booking_outcome(ticket)
+    return booking_outcome("confirmed", ticket) if ticket["status"] == "used"
+
+    booking_outcome("cancelled", ticket).merge("google_deleted" => ticket["google_deleted"] == true)
+  end
+
+  def linked_result(ticket)
+    return outside_search_conflict if ticket["scheduling_link_outside_search"] == true
+
+    original = read_ticket(ticket.fetch("scheduling_linked_token"))
+    return outcome("unknown") unless valid_original?(original, ticket, ticket.fetch("scheduling_intent"))
+    return outcome("unknown") unless original["attempted_at"] == ticket["attempted_at"]
+    return outside_search_conflict unless original_slot_in_search?(original, ticket)
+
+    result_for(original)
+  end
+
+  def outside_search_conflict = outcome("conflict", "reason" => "original_outside_search")
+
+  def booking_outcome(status, ticket)
+    id = self.class.short_id(ticket.fetch("token"))
+    outcome(status, "booking_id" => id, "starts_at" => ticket["slot_start"], "ends_at" => ticket["slot_end"],
+                    **period_outcome(ticket))
+  end
+
+  def period_outcome(ticket)
+    period = ticket["scheduling_unsearched_period"]
+    period ? { "unsearched_period" => period } : {}
+  end
+
+  def outcome(status, attrs = {}) = { "status" => status }.merge(attrs)
+end # rubocop:enable Metrics/ClassLength

@@ -41,6 +41,12 @@ get "/tickets" do
   require_admin_page!
   # 一覧は直近 30 日分（TicketStore.all 側で絞り込み済み）。件数・ページの解釈は PaginationHelpers に集約。
   page = paginate(TicketStore.all)
+  @pending_scheduling = begin
+    TicketStore.scheduling_pending
+  rescue StandardError => e
+    warn "[admin] 秘書の未確認依頼を読み込めません: #{e.class}"
+    nil
+  end
   @tickets = page.items
   @page = page.page
   @per = page.per
@@ -53,6 +59,7 @@ end
 get "/settings" do
   require_admin_page!
   @settings = SettingsStore.load
+  @scheduling_policy = SchedulingPolicy.new(@settings)
   # 発行直後のキーは本人セッションで一度だけ表示する（取り出しと同時に削除）。
   @new_api_key = session.delete(:new_api_key)
   @new_scheduling_api_key = session.delete(:new_scheduling_api_key)
@@ -88,7 +95,7 @@ post "/settings" do
   require_admin!
   values = settings_params
   if settings_valid?(values)
-    SettingsStore.save(values)
+    BOOKING_LOCK.synchronize { SettingsStore.save(values) }
     AuditLog.record(:settings_update, ip: client_ip)
     session[:flash] = "設定を保存しました。"
   else
@@ -97,12 +104,33 @@ post "/settings" do
   redirect "/settings"
 end
 
+post "/settings/scheduling_policy" do
+  require_admin!
+  values = scheduling_policy_params
+  if values.nil?
+    session[:flash] = "日程調整の委任設定を確認してください。所要時間は 15 分の正の倍数で入力してください。"
+  elsif values["auto_confirm"] && !SCHEDULING_BOOKING_ENABLED
+    session[:flash] = "再起動後も使える暗号鍵を設定すると、自動確定を有効にできます。"
+  else
+    BOOKING_LOCK.synchronize { SettingsStore.save(SchedulingPolicy::FIELD => values) }
+    AuditLog.record(:settings_update, ip: client_ip, target: "scheduling_policy")
+    session[:flash] = "日程調整の委任設定を保存しました。"
+  end
+  redirect "/settings"
+end
+
 post "/settings/google/disconnect" do
   require_admin!
   # refresh・再連携と直列化し、最新トークンの revoke とローカル削除をまとめる。
-  TokenStore.with_lock(:google) do
-    revoke_google_token
-    TokenStore.clear
+  begin
+    change_google_connection do
+      revoke_google_token
+      TokenStore.clear
+    end
+  rescue SystemCallError, IOError => e
+    warn "[oauth] Google 連携情報の削除失敗: #{e.class}"
+    session[:flash_alert] = "Google 連携情報を削除できませんでした。保存先の権限や状態を確認して、もう一度解除してください。"
+    redirect "/settings"
   end
   AuditLog.record(:oauth_disconnect, ip: client_ip, target: "google")
   session[:flash] = "Google 連携を解除しました。"
@@ -154,7 +182,7 @@ post "/settings/scheduling_api_keys" do
   label = params[:label].to_s.strip
   key = SecureRandom.hex(32)
   entry = { "id" => SecureRandom.uuid, "digest" => Digest::SHA256.hexdigest(key), "created_at" => Time.now.iso8601 }
-  error = save_issued_api_key(label, entry, field: ApiHelpers::SCHEDULING_API_KEY_FIELD)
+  error = BOOKING_LOCK.synchronize { save_issued_api_key(label, entry, field: ApiHelpers::SCHEDULING_API_KEY_FIELD) }
   if error
     session[:flash] = error
     redirect "/settings"
@@ -170,13 +198,15 @@ post "/settings/scheduling_api_keys/delete" do
   label = params[:label].to_s
   id = params[:id].to_s
   field = ApiHelpers::SCHEDULING_API_KEY_FIELD
-  removed = SettingsStore.update do |current|
-    keys = stored_api_keys(current, field: field)
-    # 削除フォームを開いた後に同じラベルで再発行されても、新しいキーを失効させない。
-    entry = keys[label]
-    next [nil, false] unless entry.is_a?(Hash) && entry["id"] == id
+  removed = BOOKING_LOCK.synchronize do
+    SettingsStore.update do |current|
+      keys = stored_api_keys(current, field: field)
+      # 削除フォームを開いた後に同じラベルで再発行されても、新しいキーを失効させない。
+      entry = keys[label]
+      next [nil, false] unless entry.is_a?(Hash) && entry["id"] == id
 
-    [current.merge(field => keys.except(label)), true]
+      [current.merge(field => keys.except(label)), true]
+    end
   end
   if removed
     AuditLog.record(:api_key_revoked, ip: client_ip, target: "#{label} scope=scheduling")
@@ -232,12 +262,13 @@ get "/auth/google/callback" do
   halt 400, "連携がキャンセルされました。" if params[:code].to_s.empty?
 
   # code 交換から保存まで解除と直列化する。交換中に revoke されると新トークンも失効し得る。
-  TokenStore.with_lock(:google) do
+  change_google_connection do
     token = OAuthClients.google.auth_code.get_token(
       params[:code], redirect_uri: google_redirect_uri, code_verifier: verifier
     )
     # 連携時に主催者（管理者）のメールを取得し、トークンと一緒に保存する。
-    TokenStore.save(token.to_hash.merge("admin_email" => fetch_google_email(token)))
+    TokenStore.save(token.to_hash.merge("admin_email" => fetch_google_email(token),
+                                        "scheduling_connection_id" => SecureRandom.uuid))
   end
   AuditLog.record(:oauth_connect, ip: client_ip, target: "google")
   session[:flash] = "Google と連携しました。"

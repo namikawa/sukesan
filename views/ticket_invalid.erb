@@ -19,6 +19,9 @@
     </div>
   <% end %>
   <p class="block has-text-grey">同じ URL で再度登録することはできません。別の予定を調整したい場合は、管理者に新しい URL の発行を依頼してください。</p>
+<% elsif @ticket_status == "unconfirmed" %>
+  <p class="block">予約または仮押さえの結果を確認できません。</p>
+  <p class="block has-text-grey">元の Google カレンダーで予定を確認するよう、管理者にお問い合わせください。</p>
 <% elsif @ticket_status == "expired" %>
   <p class="block">この URL は有効期限が切れています。</p>
   <p class="block has-text-grey">お手数ですが、管理者に新しい URL の発行を依頼してください。</p>
