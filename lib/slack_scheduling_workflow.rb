@@ -125,7 +125,7 @@ class SlackSchedulingWorkflow
     def prepare_offer
       return if @record["thread_id"] && handle_new_replies?(supersede: true)
 
-      windows = @record.fetch("search_windows") { @record.dig("reply", "windows") }
+      windows = @record["search_windows"]
       first, last = search_period(windows)
       found = @api.search(start_date: first, end_date: last, duration_minutes: @record.fetch("duration_minutes"),
                           windows:)
@@ -171,7 +171,6 @@ class SlackSchedulingWorkflow
 
     def resume_booking
       return if handle_new_replies?(supersede: true)
-      return hold("owner_approval_period_unavailable") unless legacy_period_allows?(@record.fetch("reply"))
 
       advance("resume_booking")
       return unless @state["lookup_after"] || @state["notice"] || @state["approval"]
@@ -228,7 +227,7 @@ class SlackSchedulingWorkflow
 
     def matching_period?(record)
       fields = %w[start_date end_date]
-      !record.key?("start_date") || record.slice(*fields) == @state.slice(*fields)
+      record.slice(*fields) == @state.slice(*fields)
     end
 
     def hold(notice) = update("status" => "needs_attention", "notice" => notice)

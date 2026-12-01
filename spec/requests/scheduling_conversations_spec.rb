@@ -89,10 +89,6 @@ RSpec.describe "日程調整専用 API の会話" do
     body
   end
 
-  def update_saved_conversation(record, &)
-    SchedulingConversationStore.update(key_id: "first", id: record.fetch("id"), &)
-  end
-
   def in_timezone(zone)
     previous = ENV.fetch("TZ", nil)
     ENV["TZ"] = zone
@@ -357,38 +353,6 @@ RSpec.describe "日程調整専用 API の会話" do
     expect(last_response.body).not_to include("（UTC）")
   end
 
-  it "絶対時刻の境界を保存していない旧依頼には具体的な枠の所有者承認を求める" do
-    period = date.iso8601
-    awaiting = offer(start(start_date: period, end_date: period))
-    update_saved_conversation(awaiting) { |saved| saved.except("owner_period") }
-
-    pending = reply(awaiting, selected_position: 2)
-    expect(pending).to include("status" => "owner_approval_pending")
-    expect(pending.dig("approval", "starts_at")).to eq(morning)
-    expect(a_request(:post, events)).not_to have_been_made
-
-    login_admin!
-    get approval_path(pending)
-    expect(last_response.status).to eq(200)
-    expect(last_response.body).to include("予約日時を確認", "受付時に指定した日付", "受付時の期間境界が未確認",
-                                          "この日時を承認する", "#{date.strftime('%Y/%m/%d')} 09:00")
-    expect(last_response.body).not_to include("指定期間外", "自動確定を任せた期間（日本時間）")
-  end
-
-  it "旧形式の期間で試行済みの予約も、保存した合意範囲内なら確定連絡前に照会できる" do
-    accepted = google_accept
-    period = date.iso8601
-    awaiting = offer(start(start_date: period, end_date: period))
-    windows = [{ starts_at: "#{date}T05:00:00Z", ends_at: "#{date}T20:00:00Z" }]
-    confirmed = reply(awaiting, windows: windows)
-    expect(confirmed).to include("status" => "confirmed")
-    update_saved_conversation(confirmed) { |saved| saved.except("owner_period") }
-
-    sending = in_timezone("UTC") { action(confirmed, "begin_send", operation_id: "send-confirmation") }
-    expect(sending).to include("status" => "confirmation_sending")
-    expect(accepted).to have_been_requested.once
-  end
-
   it "期間外の候補も送信でき、所有者承認の後に一致する枠だけ再開する" do
     google = google_accept
     previous_day = (date - 1).iso8601
@@ -478,22 +442,6 @@ RSpec.describe "日程調整専用 API の会話" do
     expect(a_request(:post, events)).not_to have_been_made
   end
 
-  it "番号で返信を上書きする前に、旧記録で返信内にだけ残っている希望を引き継ぐ" do
-    awaiting = offer
-    finish = "#{date}T14:30:00+09:00"
-    windows = [{ "starts_at" => afternoon, "ends_at" => finish }]
-    update_saved_conversation(awaiting) do |saved|
-      saved.merge("reply" => { "message_id" => "prior", "windows" => windows }).except("search_windows")
-    end
-    availability_events([{ "id" => "busy", "start" => { "dateTime" => afternoon },
-                           "end" => { "dateTime" => finish } }])
-    rejected = reply(awaiting, selected_position: 1)
-    expect(rejected).to include("status" => "needs_offer", "search_windows" => windows)
-
-    prepare(rejected, issue, operation_id: "outside-window", selected_starts: [morning])
-    expect(body.dig("error", "code")).to eq("invalid_offer")
-  end
-
   %i[selected_position windows].each do |choice|
     it "枠が埋まった後に聞き返してから、#{choice} の範囲で検索し直す" do
       accepted = google_accept
@@ -523,33 +471,6 @@ RSpec.describe "日程調整専用 API の会話" do
     expect(supersede_with_clarification(pending, message_id: "reply")).to include("applied" => false)
     expect(reply(awaiting, selected_position: 2, operation_id: "redelivery")).to include("applied" => false)
     expect(a_request(:post, events)).not_to have_been_made
-  end
-
-  ["search_windows と reply.windows", "reply.windows のみ"].each do |location|
-    it "旧記録の #{location} に残った誤った時間帯を、聞き返し後の再提案に使わない" do
-      awaiting = offer
-      next_date = future_business_day(from: date + 5)
-      windows = [{ starts_at: "#{next_date}T14:00:00+09:00", ends_at: "#{next_date}T15:00:00+09:00" }]
-      pending = interrupt_reply(awaiting, windows:)
-      update_saved_conversation(pending) do |saved|
-        old = saved.except("previous_search_windows", "search_windows")
-        location == "reply.windows のみ" ? old : old.merge("search_windows" => windows)
-      end
-
-      restored = supersede_with_clarification(pending, message_id: "reply")
-      expect(restored).to include("status" => "awaiting_reply", "applied" => true)
-      expect(restored).not_to have_key("search_windows")
-      expect(reply(awaiting, windows:, operation_id: "redelivered-windows")).to include("applied" => false)
-
-      availability_events([{ "id" => "busy", "start" => { "dateTime" => morning },
-                             "end" => { "dateTime" => "#{date}T09:30:00+09:00" } }])
-      rejected = reply(restored, selected_position: 2, message_id: "second-reply", operation_id: "new-agreement")
-      expect(rejected).to include("status" => "needs_offer")
-      expect(rejected).not_to have_key("search_windows")
-      prepared = prepare(rejected, issue, operation_id: "offer-again", selected_starts: [afternoon])
-      expect(prepared).to include("status" => "offer_ready")
-      expect(a_request(:post, events)).not_to have_been_made
-    end
   end
 
   it "時間帯の同意を取り下げても、先に問い合わせで確認した希望を次の再提案に使う" do

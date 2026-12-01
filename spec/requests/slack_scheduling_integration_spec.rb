@@ -36,46 +36,40 @@ RSpec.describe "Slack の DM と日程調整 API" do
     end)
   end
 
-  {
-    "二度の聞き返し後も最初の元投稿の編集を確認し、矛盾を解消した新しい番号で確定する" => :current,
-    "直近の聞き返し元だけが残った旧案件でも、最初の元投稿の編集を確認してから確定する" => :legacy
-  }.each do |description, checkpoint_format|
-    it description do
-      insert = accept_booking
-      cursors = []
-      stub_reply_pages do |query|
-        cursors << query["cursor"] if Time.now == monday + 183
-        nil
-      end
-      with_offered_case do |worker, api, id, restart, directory|
-        allow(Time).to receive(:now).and_return(monday)
-        first = reply("日程を確認します。", "000011")
-        incoming.push(first, reply("少々お待ちください。", "000012"))
-        progress(worker, id) { outbox.size == 2 }
-        expect(outbox.last.fetch("text")).to include("1通にまとめて")
+  it "二度の聞き返し後も最初の元投稿の編集を確認し、矛盾を解消した新しい番号で確定する" do
+    insert = accept_booking
+    cursors = []
+    stub_reply_pages do |query|
+      cursors << query["cursor"] if Time.now == monday + 183
+      nil
+    end
+    with_offered_case do |worker, api, id, restart|
+      allow(Time).to receive(:now).and_return(monday)
+      first = reply("日程を確認します。", "000011")
+      incoming.push(first, reply("少々お待ちください。", "000012"))
+      progress(worker, id) { outbox.size == 2 }
+      expect(outbox.last.fetch("text")).to include("1通にまとめて")
 
-        allow(Time).to receive(:now).and_return(monday + 61)
-        append_bot_replies
-        latest = reply("まだ迷っています。", "000021")
-        incoming << latest
-        progress(worker, id) { outbox.size == 3 }
-        expect(outbox.last.fetch("text")).to eq(SlackSchedulingReply.clarification)
-        save_legacy_reply_checkpoint(directory, id, latest.fetch("ts")) if checkpoint_format == :legacy
+      allow(Time).to receive(:now).and_return(monday + 61)
+      append_bot_replies
+      latest = reply("まだ迷っています。", "000021")
+      incoming << latest
+      progress(worker, id) { outbox.size == 3 }
+      expect(outbox.last.fetch("text")).to eq(SlackSchedulingReply.clarification)
 
-        allow(Time).to receive(:now).and_return(monday + 122)
-        incoming << reply("2番でお願いします", "000011")
-        edit_reply(first, "今回は辞退します。", at: "#{(monday + 122).to_i}.000012")
-        worker = restart.call
-        progress(worker, id) { outbox.size == 4 }
-        expect(api.get_conversation(id:)).to include("status" => "awaiting_reply")
-        expect(outbox.last.fetch("text")).to include("1通にまとめて")
-        expect(insert).not_to have_been_requested
+      allow(Time).to receive(:now).and_return(monday + 122)
+      incoming << reply("2番でお願いします", "000011")
+      edit_reply(first, "今回は辞退します。", at: "#{(monday + 122).to_i}.000012")
+      worker = restart.call
+      progress(worker, id) { outbox.size == 4 }
+      expect(api.get_conversation(id:)).to include("status" => "awaiting_reply")
+      expect(outbox.last.fetch("text")).to include("1通にまとめて")
+      expect(insert).not_to have_been_requested
 
-        allow(Time).to receive(:now).and_return(monday + 183)
-        confirm_third_option(restart.call, api, id)
-        expect_single_confirmation(insert, post_count: 5)
-        expect(cursors).to include("page-#{SlackSchedulingClient::PAGE_SIZE}")
-      end
+      allow(Time).to receive(:now).and_return(monday + 183)
+      confirm_third_option(restart.call, api, id)
+      expect_single_confirmation(insert, post_count: 5)
+      expect(cursors).to include("page-#{SlackSchedulingClient::PAGE_SIZE}")
     end
   end
 
@@ -100,36 +94,6 @@ RSpec.describe "Slack の DM と日程調整 API" do
       worker = restart.call
       progress(worker, id) { worker.status(id:).fetch("status") == "completed" }
       expect(api.get_conversation(id:).fetch("booking")).to include(new_offer.fetch("slots").first)
-      expect_single_confirmation(insert, post_count: 4)
-    end
-  end
-
-  it "旧案件の履歴を復元するときも、再提案より前の問い合わせの編集を引き継がない" do
-    insert = accept_booking
-    stub_reply_pages
-    with_offered_case do |worker, api, id, restart, directory|
-      allow(Time).to receive(:now).and_return(monday)
-      inquiry = reply("木曜午後は空いていますか？", "000011")
-      incoming << inquiry
-      progress(worker, id) { api.get_conversation(id:).fetch("status") == "needs_offer" }
-
-      allow(Time).to receive(:now).and_return(monday + 61)
-      progress(worker, id) { outbox.size == 2 && api.get_conversation(id:).fetch("status") == "awaiting_reply" }
-      new_slot = api.get_conversation(id:).dig("offer", "slots").first
-
-      allow(Time).to receive(:now).and_return(monday + 122)
-      latest = reply("まだ迷っています。", "000011")
-      incoming << latest
-      progress(worker, id) { outbox.size == 3 }
-      expect(outbox.last.fetch("text")).to eq(SlackSchedulingReply.clarification)
-      save_legacy_reply_checkpoint(directory, id, latest.fetch("ts"))
-
-      allow(Time).to receive(:now).and_return(monday + 183)
-      incoming << reply("4番でお願いします", "000011")
-      edit_reply(inquiry, "今回は辞退します。", at: "#{(monday + 183).to_i}.000012")
-      worker = restart.call
-      progress(worker, id) { worker.status(id:).fetch("status") == "completed" }
-      expect(api.get_conversation(id:).fetch("booking")).to include(new_slot)
       expect_single_confirmation(insert, post_count: 4)
     end
   end
@@ -608,38 +572,6 @@ RSpec.describe "Slack の DM と日程調整 API" do
     end
   end
 
-  it "受付時の期間がワーカーにだけ残っている案件では、新しい番号回答で予約しない" do
-    insert = accept_booking
-    with_offered_case(legacy: true) do |_worker, api, id, restart|
-      expect(api.get_conversation(id:)).not_to have_key("start_date")
-      allow(Time).to receive(:now).and_return(monday)
-      incoming << reply("2番でお願いします", "000001")
-      worker = restart.call
-      worker.once
-      expect(worker.status(id:)).to include("status" => "needs_attention",
-                                            "notice" => "owner_approval_period_unavailable")
-      expect(api.get_conversation(id:)).to include("status" => "awaiting_reply")
-      expect(outbox.size).to eq(1)
-      expect(insert).not_to have_been_requested
-    end
-  end
-
-  it "受付時の期間がワーカーにだけ残っている案件では、保存済みの番号による未試行の予約を再開しない" do
-    insert = accept_booking
-    with_offered_case(legacy: true) do |_worker, api, id, restart|
-      allow(Time).to receive(:now).and_return(monday)
-      save_numbered_agreement(api, id)
-      worker = restart.call
-      worker.once
-      expect(worker.status(id:)).to include("status" => "needs_attention",
-                                            "notice" => "owner_approval_period_unavailable")
-      expect(api.get_conversation(id:)).to include("status" => "booking_pending",
-                                                   "booking" => hash_including("status" => "no_record"))
-      expect(outbox.size).to eq(1)
-      expect(insert).not_to have_been_requested
-    end
-  end
-
   it "確定連絡が回数制限を受けた後、管理 API で取り消した予約を先方に確定と伝えない" do
     insert = accept_booking
     with_offered_case do |worker, api, id, restart|
@@ -718,7 +650,7 @@ RSpec.describe "Slack の DM と日程調整 API" do
     end
   end
 
-  def with_offered_case(legacy: false)
+  def with_offered_case
     Dir.mktmpdir("sukesan-slack-integration-") do |dir|
       api, slack = clients(dir)
       directory = File.join(dir, "cases")
@@ -727,33 +659,16 @@ RSpec.describe "Slack の DM と日程調整 API" do
         SlackSchedulingWorker.new(workflow:, directory:)
       end
       worker = restart.call
-      id = start_case(worker, api, directory, legacy:)
+      id = start_case(worker)
       progress(worker, id) { outbox.size == 1 && api.get_conversation(id:)["status"] == "awaiting_reply" }
-      yield worker, api, id, restart, directory
+      yield worker, api, id, restart
     end
   end
 
-  def start_case(worker, api, directory, legacy:)
+  def start_case(worker)
     input = { operation_id: "offer-friday", peer: "UPEER", requester_name: "先方", title: "設計相談",
               duration_minutes: 30, start_date: "2026-12-08", end_date: "2026-12-11" }
-    legacy ? save_legacy_case(api, directory, input) : worker.start(**input).fetch("id")
-  end
-
-  def save_legacy_case(api, directory, input)
-    fields = %i[start_date end_date]
-    dates = input.slice(*fields).transform_keys(&:to_s)
-    record = api.start_conversation(input.except(*fields).transform_keys(&:to_s).merge("account" => "slack:T123:UBOT"))
-    id = record.fetch("id")
-    state = record.slice("id", "account", "peer").merge(dates, "status" => "active")
-    File.open(File.join(directory, "#{id}.json"), "w", 0o600) { |file| file.write(JSON.generate(state)) }
-    id
-  end
-
-  def save_legacy_reply_checkpoint(directory, id, latest)
-    path = File.join(directory, "#{id}.json")
-    state = JSON.parse(File.read(path)).except("reply_tracking_offer_ts")
-    state["reply_observations"] = { latest => nil }
-    File.write(path, JSON.generate(state))
+    worker.start(**input).fetch("id")
   end
 
   def accept_booking

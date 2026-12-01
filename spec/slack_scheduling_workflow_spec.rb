@@ -20,7 +20,8 @@ RSpec.describe SlackSchedulingWorkflow do
   end
   let(:waiting_state) do
     start_state.merge("channel" => channel, "thread_ts" => root, "offer_ts" => root, "after_ts" => root,
-                      "offer_offset" => 0, "next_offset" => 2, "reply_tracking_offer_ts" => root)
+                      "offer_offset" => 0, "next_offset" => 2, "reply_tracking_offer_ts" => root,
+                      "reply_observations" => {})
   end
   let(:slots) do
     (13..14).map do |hour|
@@ -102,7 +103,7 @@ RSpec.describe SlackSchedulingWorkflow do
     it "問い合わせに記録された希望時間帯で再検索し、空きがなければ保留する" do
       windows = [{ "starts_at" => "2026-12-03T03:00:00Z", "ends_at" => "2026-12-03T15:00:00Z" }]
       reply = { "reply_kind" => "inquiry", "windows" => windows }
-      needs_offer = waiting.merge("status" => "needs_offer", "reply" => reply)
+      needs_offer = waiting.merge("status" => "needs_offer", "reply" => reply, "search_windows" => windows)
       expect(api).to receive(:get_conversation).with(id:).and_return(needs_offer)
       expect(slack).to receive(:replies).with(**reply_request).and_return(page([]))
       expect(api).to receive(:search).with(start_date: "2026-12-02", end_date: "2026-12-04", duration_minutes: 30,
@@ -692,15 +693,6 @@ RSpec.describe SlackSchedulingWorkflow do
       expect(tick(held.merge("status" => "active"))).to include(reason)
     end
 
-    it "元の期間をサーバーに保存していない案件は期間内に見える時間帯指定も保留する" do
-      expect(api).to receive(:get_conversation).with(id:).and_return(waiting.except("start_date", "end_date"))
-      expect(slack).to receive(:replies).with(**reply_request)
-                                        .and_return(page([incoming("木曜午後の空いているところでお願いします")]))
-
-      expect(tick(waiting_state)).to include("status" => "needs_attention",
-                                             "notice" => "owner_approval_period_unavailable")
-    end
-
     it "予約の委任を無効にしている場合は理由を表示し、委任後に同じ返信を処理できる" do
       expect(api).to receive(:get_conversation).with(id:).twice.and_return(waiting)
       expect(slack).to receive(:replies).with(**reply_request).twice
@@ -714,29 +706,6 @@ RSpec.describe SlackSchedulingWorkflow do
       held = tick(waiting_state)
       expect(held).to include("status" => "needs_attention", "notice" => "booking_not_delegated")
       expect(tick(held.merge("status" => "active"))).to include("last_reply_ts" => reply_ts, "notice" => nil)
-    end
-
-    it "期間をサーバーに保存していない案件でも試行済みの予約を照会し、同じスレッドに確定を投稿する" do
-      legacy = waiting.except("start_date", "end_date")
-      pending = legacy.merge("status" => "booking_pending", "version" => 4, "booking" => { "status" => "unknown" })
-      confirmed = legacy.merge("status" => "confirmed", "version" => 5,
-                               "booking" => slots.first.merge("status" => "confirmed"))
-      expect(api).to receive(:get_conversation).with(id:).twice.and_return(pending, confirmed)
-      expect(api).to receive(:advance_conversation).with(id:, operation: hash_including("action" => "lookup_booking"))
-                                                   .and_return(confirmed)
-      expect(api).to receive(:advance_conversation).with(id:,
-                                                         operation: hash_including("action" => "begin_send")) do |args|
-        key = args.fetch(:operation).fetch("operation_id")
-        confirmed.merge("status" => "confirmation_sending", "version" => 6, "send_operation_id" => key,
-                        "applied" => true)
-      end
-      expect(slack).to receive(:post_message).with(channel:, text: a_string_including("確定しました"), thread_ts: root,
-                                                   block_id: anything).and_return(followup)
-      expect(api).to receive(:advance_conversation).with(
-        id:, operation: hash_including("action" => "record_sent", "thread_id" => root, "message_id" => followup)
-      ).and_return(confirmed.merge("status" => "completed", "confirmation_message_id" => followup, "applied" => true))
-
-      expect(tick(tick(waiting_state))).to include("status" => "completed", "delivery" => nil)
     end
   end
 end

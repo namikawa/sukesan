@@ -30,9 +30,6 @@
     <% end %>
     （日本時間）
   </p>
-  <% if @conversation["start_date"] && !@owner_period %>
-    <p class="block">受付時の期間境界が未確認のため、予約する日時ごとに承認が必要です。</p>
-  <% end %>
   <p class="block">承認後、秘書が相手からの追伸と空き状況を再確認し、この日時で予約します。</p>
   <form method="post" action="<%= request.path %>">
     <input type="hidden" name="authenticity_token" value="<%= csrf_token %>">

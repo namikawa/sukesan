@@ -21,7 +21,6 @@ module SlackSchedulingReplies # rubocop:disable Metrics/ModuleLength
       hold(issue)
       return true
     end
-    restore_reply_tracking(scan) if restoring_reply_tracking?
 
     matches = reply_matches(scan)
     if matches.empty? && !scan.fetch("early_references").empty?
@@ -55,21 +54,7 @@ module SlackSchedulingReplies # rubocop:disable Metrics/ModuleLength
     sources = reply_observations.keys
     latest = @record.dig("reply", "message_id")
     sources |= [latest] if timestamp(latest)
-    sources |= [@state.fetch("offer_ts")] if restoring_reply_tracking?
     sources
-  end
-
-  def restoring_reply_tracking?
-    offer = @state.fetch("offer_ts")
-    return false if @state["reply_tracking_offer_ts"] == offer
-
-    timestamp(@state["clarification_ts"])&.>(timestamp(offer))
-  end
-
-  def restore_reply_tracking(scan)
-    versions = scan.fetch("restored_reply_versions", {})
-    update("reply_tracking_offer_ts" => @state.fetch("offer_ts"),
-           "reply_observations" => reply_observations.merge(versions))
   end
 
   def agreement_ts
@@ -121,22 +106,11 @@ module SlackSchedulingReplies # rubocop:disable Metrics/ModuleLength
 
   def reply_watermark
     initial = @state["after_ts"] || @state.fetch("offer_ts")
-    last = @state["reply_through_ts"] || @state["last_reply_ts"]
-    record_ts = @record.dig("reply", "message_id") unless @state["reply_through_ts"]
-    [initial, last, record_ts].select { |value| timestamp(value) }.max_by { |value| timestamp(value) }
+    last = @state["reply_through_ts"] || @record.dig("reply", "message_id")
+    [initial, last].select { |value| timestamp(value) }.max_by { |value| timestamp(value) }
   end
 
-  def reply_observations
-    observations = @state.fetch("reply_observations") do
-      last = @state["last_reply_ts"]
-      last ? { last => nil } : {}
-    end
-    offer = @state["offer_ts"]
-    return observations if @state["reply_tracking_offer_ts"] == offer
-
-    instant = timestamp(offer)
-    observations.select { |source_ts, _| timestamp(source_ts)&.>(instant) }
-  end
+  def reply_observations = @state.fetch("reply_observations")
 
   def reply_summary(message, frontier)
     return unless peer_reply?(message)
@@ -155,24 +129,7 @@ module SlackSchedulingReplies # rubocop:disable Metrics/ModuleLength
     return reply.merge("before_clarification" => true) if instant > timestamp(frontier) && early_reply?(reply, instant)
     return reply if instant > timestamp(frontier) || revised_observation?(reply)
 
-    return reply.merge("prior" => true) if reply_observations.key?(reply.fetch("source_ts"))
-
-    restore_reply_observation(reply, instant) if restoring_reply_tracking?
-  end
-
-  def restore_reply_observation(reply, instant)
-    return unless instant > timestamp(@state.fetch("offer_ts"))
-
-    restored = reply.merge("restored" => true)
-    return restored if restored_reply_changed?(reply)
-
-    restored.merge("prior" => true)
-  end
-
-  def restored_reply_changed?(reply)
-    return false unless reply["edited"]
-
-    reply["unverified_edit"] || timestamp(reply.fetch("revision")) > timestamp(@state["clarification_ts"])
+    reply.merge("prior" => true) if reply_observations.key?(reply.fetch("source_ts"))
   end
 
   def early_reply?(reply, instant)
@@ -243,7 +200,6 @@ module SlackSchedulingReplies # rubocop:disable Metrics/ModuleLength
     if clarification && !supersede
       return start_delivery("clarification", reply_ts:, combine_replies: multiple, observations:)
     end
-    return hold("owner_approval_period_unavailable") unless legacy_period_allows?(reply)
 
     mode = multiple ? "combined" : "single" if clarification
     submit_reply(reply, reply_ts, supersede:, clarification: mode, observations:)
@@ -350,10 +306,10 @@ module SlackSchedulingReplies # rubocop:disable Metrics/ModuleLength
   def unposted_offer? = @state.dig("delivery", "kind") == "offer" && unposted_delivery?
 
   def reply_checkpoint(reply_ts, observations: nil)
-    observations ||= @state["reply_attempt_observations"]
+    observations ||= @state.fetch("reply_attempt_observations")
     changes = { "reply_attempt_ts" => nil, "reply_attempt_observations" => nil, "reply_reconfirmation" => nil,
                 "reply_clarification" => nil, "last_reply_ts" => reply_ts, "approval" => nil, "notice" => nil }
-    observations ? changes.merge(reply_observation_checkpoint(observations)) : changes
+    changes.merge(reply_observation_checkpoint(observations))
   end
 
   def reply_observation_checkpoint(observations)
@@ -363,8 +319,4 @@ module SlackSchedulingReplies # rubocop:disable Metrics/ModuleLength
   end
 
   def reset_reply_tracking = { "reply_observations" => {}, "clarification_ts" => nil, "reply_tracking_offer_ts" => nil }
-
-  def legacy_period_allows?(reply)
-    @record.key?("start_date") || !booking_reply?(reply)
-  end
 end

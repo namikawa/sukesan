@@ -40,8 +40,6 @@ class SchedulingConversationBooking # rubocop:disable Metrics/ClassLength
     authorize!(record)
     active_query = reusable?(record)
     choice = choice_from(record.fetch("offer"), reply)
-    return prepare_approval(record, choice, bounds: nil) if legacy_owner_period?(record)
-
     allowed_choice = within_owner_period(record, choice)
     result = plan_allowed(record, allowed_choice, active_query:)
     return result if result&.key?("request_id") || result&.key?("unsearched_period") || choice == allowed_choice
@@ -56,9 +54,6 @@ class SchedulingConversationBooking # rubocop:disable Metrics/ClassLength
 
   def resume_plan(record)
     authorize!(record)
-    if legacy_owner_period?(record) && !record["approved_slot"]
-      return prepare_approval(record, choice_from(record.fetch("offer"), record.fetch("reply")), bounds: nil)
-    end
 
     request_id = record.fetch("booking").fetch("request_id")
     return { "request_id" => request_id } if @service.conversation_query(request_id)
@@ -77,7 +72,8 @@ class SchedulingConversationBooking # rubocop:disable Metrics/ClassLength
 
   def lookup(record, include_expired_query: false, check_calendar: false)
     request_id = record.fetch("booking").fetch("request_id")
-    lookup_result(record, request_id:, include_expired_query:, check_calendar:).merge("request_id" => request_id)
+    @service.lookup(request_id:, intent: intent_for(record), include_expired_query:, check_calendar:)
+            .merge("request_id" => request_id)
   rescue SchedulingBookingService::NotFound
     if include_expired_query
       return { "status" => "conflict", "reason" => "request_unverifiable", "request_id" => request_id }
@@ -88,29 +84,8 @@ class SchedulingConversationBooking # rubocop:disable Metrics/ClassLength
 
   private
 
-  def lookup_result(record, **)
-    if legacy_owner_period?(record) && !record["approved_slot"]
-      expected = intent_for(record, choice: choice_from(record.fetch("offer"), record.fetch("reply")))
-      return @service.lookup(**) { |recorded| compatible_legacy_intent?(recorded, expected) }
-    end
-
-    @service.lookup(intent: intent_for(record), **)
-  end
-
-  def compatible_legacy_intent?(recorded, expected)
-    return recorded == expected unless expected.key?("windows")
-    return false unless recorded.is_a?(Hash) && recorded.except("windows") == expected.except("windows")
-
-    # 過去の委任期間は復元せず、保存された予約の時間帯が実際の同意範囲内だったかを読む。
-    consented = SchedulingTimeWindows.parse(expected.fetch("windows"))
-    SchedulingTimeWindows.parse(recorded["windows"]).all? do |start, finish|
-      SchedulingTimeWindows.cover?(consented, start, finish)
-    end
-  rescue ArgumentError
-    false
-  end
-
-  def intent_for(record, choice: booking_choice(record))
+  def intent_for(record)
+    choice = booking_choice(record)
     selection = if choice.key?(:allowed_starts)
                   { "selected_starts" => choice.fetch(:allowed_starts).map(&:iso8601) }
                 else
@@ -149,10 +124,6 @@ class SchedulingConversationBooking # rubocop:disable Metrics/ClassLength
     raise Unavailable, cause: nil
   end
 
-  def legacy_owner_period?(record)
-    record.key?("start_date") && !record.key?("owner_period")
-  end
-
   def plan_allowed(record, choice, active_query:)
     return if choice.values.first.empty?
 
@@ -161,11 +132,11 @@ class SchedulingConversationBooking # rubocop:disable Metrics/ClassLength
     refresh_request(record.fetch("duration_minutes"), **choice)
   end
 
-  def prepare_approval(record, choice, bounds: owner_period(record))
+  def prepare_approval(record, choice)
+    first, last = owner_period(record)
     duration = record.fetch("duration_minutes")
     _, result = search_reply(duration, choice)
-    first, last = bounds
-    slot = result.slots.find { |candidate| !bounds || candidate.starts_at < first || last < candidate.ends_at }
+    slot = result.slots.find { |candidate| candidate.starts_at < first || last < candidate.ends_at }
     return no_slot(result) unless slot
 
     { "approval" => slot_view(slot.starts_at.iso8601, duration) }
@@ -198,8 +169,7 @@ class SchedulingConversationBooking # rubocop:disable Metrics/ClassLength
   end
 
   def validate_search_windows!(record, slots)
-    reply = record.fetch("reply", {})
-    stored = record["search_windows"] || reply["windows"]
+    stored = record["search_windows"]
     return unless stored
 
     windows = SchedulingTimeWindows.parse(stored)
