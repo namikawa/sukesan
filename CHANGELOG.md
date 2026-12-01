@@ -1,10 +1,10 @@
 # 変更履歴
 
-## [未リリース]
+## [1.2.0] - 2026-12-02
 
 ### 追加
 
-- 日程調整の空き検索で希望時間帯を複数指定できる。ローカル MCP から「火曜の午後か木曜の午前」のように条件を絞り、その範囲で予約できる。
+- 日程調整の空き検索で希望時間帯を複数指定できる（`POST /api/v1/scheduling/availability`）。ローカル MCP から「火曜の午後か木曜の午前」のように条件を絞り、その範囲で予約できる。
 - 日程調整専用 API と追加の MCP ツールで、送信した候補と相手の返信を会話ごとに記録し、日をまたいで予約と確定連絡を再開できる。受付時に指定した期間外の枠を予約するには、所有者が管理画面でその1枠を承認する。[会話を使う連携の手順](docs/scheduling-conversations.md)
 - 所有者がローカル MCP またはコマンドで依頼すると、Slack Bot が相手との DM スレッドで候補の提示・再提案・予約・確定連絡を進める。ワーカーの再起動後も同じ案件を再開できる。[Slack の設定と使い方](docs/slack-scheduling.md)
 
@@ -192,6 +192,7 @@
 - Google カレンダー（必須）。Outlook 同期を使う場合は Microsoft のアプリ登録
 - macOS（launchd）/ Linux（systemd）/ Cloud Run（`max-instances 1`）
 
+[1.2.0]: https://github.com/namikawa/sukesan/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/namikawa/sukesan/compare/v1.0.6...v1.1.0
 [1.0.6]: https://github.com/namikawa/sukesan/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/namikawa/sukesan/compare/v1.0.4...v1.0.5
