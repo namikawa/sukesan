@@ -90,8 +90,11 @@ MCP クライアントのツール一覧で、利用するツールを確認し�
 | --- | --- | --- |
 | 単発の調整 | 既定で有効 | `search_availability`、`book_schedule` |
 | 送受信の窓口と連携 | `SUKESAN_MCP_CONVERSATIONS=1` | `start_scheduling_conversation`、`get_scheduling_conversation`、`advance_scheduling_conversation` |
+| Slack の DM で調整 | `SUKESAN_MCP_SLACK=1` | `start_slack_scheduling`、`get_slack_scheduling_status` |
 
 窓口と連携すると、実際に送った候補に後から届く返信を結び付けて調整を続けられます。[相手との会話で日程を決める](scheduling-conversations.md)
+
+Slack の案件は MCP で受け付け、別に起動したワーカーが Bot の DM スレッドで候補の提示から確定連絡まで進めます。[Slack の設定と使い方](slack-scheduling.md)
 
 ### 単発の調整を試す
 

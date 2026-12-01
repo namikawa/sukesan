@@ -18,5 +18,9 @@ if ENV["SUKESAN_MCP_CONVERSATIONS"] == "1"
   require_relative "../lib/scheduling_conversation_mcp"
   tools.concat(SchedulingConversationMcp.new(client).tools)
 end
+if ENV["SUKESAN_MCP_SLACK"] == "1"
+  require_relative "../lib/slack_scheduling_mcp"
+  tools.concat(SlackSchedulingMcp.new.tools)
+end
 server = MCP::Server.new(name: "sukesan", tools:, configuration:)
 MCP::Server::Transports::StdioTransport.new(server).open
