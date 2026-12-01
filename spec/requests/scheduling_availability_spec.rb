@@ -22,6 +22,15 @@ RSpec.describe "日程調整用 API /api/v1/scheduling/availability" do
     get "/api/v1/scheduling/availability", query, auth
   end
 
+  def post_availability(windows, **overrides)
+    query = { start_date: date.to_s, end_date: date.to_s, duration_minutes: 30, windows: }.merge(overrides)
+    post "/api/v1/scheduling/availability", JSON.generate(query), auth.merge("CONTENT_TYPE" => "application/json")
+  end
+
+  def window(start_clock, end_clock, day: date)
+    { starts_at: "#{day}T#{start_clock}:00+09:00", ends_at: "#{day}T#{end_clock}:00+09:00" }
+  end
+
   def google_response(payload)
     { status: 200, body: JSON.generate(payload), headers: { "Content-Type" => "application/json" } }
   end
@@ -134,5 +143,83 @@ RSpec.describe "日程調整用 API /api/v1/scheduling/availability" do
       expect(last_response.body).not_to include("<script>")
     end
     expect(TokenStore).not_to have_received(:load)
+  end
+
+  it "日付と一つの希望時間帯に全体が収まる候補を返し、時差と重複を正規化して保存する" do
+    settings["scheduling_policy"] = { "auto_confirm" => true }
+    stub_request(:get, events_url).to_return(google_response("items" => []))
+    windows = [
+      window("11:30", "12:00"), window("10:30", "10:45"), window("10:45", "11:00"),
+      window("09:30", "10:00"), { starts_at: "#{date}T00:30:00Z", ends_at: "#{date}T01:00:00Z" },
+      window("09:00", "12:00", day: date + 1)
+    ]
+    post_availability(windows)
+
+    expect(last_response.status).to eq(200)
+    expect(last_response.headers["Cache-Control"]).to eq("no-store")
+    payload = JSON.parse(last_response.body)
+    expect(payload).to include("query_only" => false, "slots" => [
+                                 window("09:30", "10:00").transform_keys(&:to_s).merge("priority" => 1),
+                                 window("11:30", "12:00").transform_keys(&:to_s).merge("priority" => 2)
+                               ])
+    token = SchedulingBookingService.internal_token(payload.fetch("request_id"))
+    saved = TicketStore.find_scheduling(token).fetch("scheduling_search_windows")
+    expect(saved.length).to eq(5)
+    expect(saved.first).to eq("starts_at" => "#{date}T00:30:00Z", "ends_at" => "#{date}T01:00:00Z")
+
+    post_availability([window("11:30", "12:00")] * 100)
+    expect(last_response.status).to eq(200)
+    updated = JSON.parse(last_response.body)
+    expect(updated.fetch("request_id")).not_to eq(payload.fetch("request_id"))
+    expect(updated.fetch("slots")).to eq([window("11:30", "12:00").transform_keys(&:to_s).merge("priority" => 1)])
+  end
+
+  it "時間帯が指定された営業日を5日まで検索し、後続の対象日を未検索とする" do
+    stub_request(:get, events_url).to_return(google_response("items" => []))
+    days = [date]
+    6.times { days << future_business_day(from: days.last + 4) }
+    windows = days.reverse.map { |day| window("10:00", "10:30", day:) }
+    post_availability(windows, end_date: (days.last + 15).to_s)
+
+    expect(last_response.status).to eq(200)
+    payload = JSON.parse(last_response.body)
+    expect(payload.fetch("slots").map { |slot| slot["starts_at"] })
+      .to eq(days.take(5).map { |day| "#{day}T10:00:00+09:00" })
+    expect(payload.fetch("unsearched_period")).to eq("start_date" => days[5].to_s, "end_date" => days.last.to_s)
+  end
+
+  it "未確認枠を読み取れない場合も希望時間帯の候補を照会専用で返す" do
+    settings["scheduling_policy"] = { "auto_confirm" => true }
+    allow(TicketStore).to receive(:pending_for_availability).and_raise(IOError)
+    stub_request(:get, events_url).to_return(google_response("items" => []))
+
+    post_availability([window("10:00", "10:30")])
+
+    expect(last_response.status).to eq(200)
+    payload = JSON.parse(last_response.body)
+    expect(payload).to include("query_only" => true, "reason" => "booking_unavailable",
+                               "slots" => [window("10:00", "10:30").transform_keys(&:to_s).merge("priority" => 1)])
+    expect(SchedulingBookingService.stored_request_id?(payload.fetch("request_id"))).to be(false)
+  end
+
+  it "不正な時間帯やJSONの項目をGoogle APIへ送らない" do
+    valid = window("10:00", "10:30")
+    invalid = [
+      nil, [], {}, [valid] * 101, [valid.except(:ends_at)], [valid.merge(label: "<script>")],
+      [valid.merge(starts_at: "#{date}T10:00:00")], [valid.merge(ends_at: "2026-02-30T10:30:00+09:00")],
+      [valid.merge(ends_at: valid[:starts_at])], [valid.merge(ends_at: "#{date}T00:00:00Z")]
+    ]
+    queries = invalid.map { |windows| [windows, {}] }
+    queries += [[[valid], { duration_minutes: "30" }], [[valid], { request_id: "availability_id" }]]
+    queries.each do |windows, overrides|
+      post_availability(windows, **overrides)
+      expect(last_response.status).to eq(400)
+      expect(JSON.parse(last_response.body).dig("error", "code")).to eq("invalid_params")
+      expect(last_response.body).not_to include("<script>")
+    end
+
+    get_availability(windows: [valid])
+    expect(last_response.status).to eq(400)
+    expect(TokenStore).not_to have_received(:load!)
   end
 end

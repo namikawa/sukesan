@@ -56,7 +56,7 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 | `write` | 参照系に加えて書き込み系（POST）も可能。`read` を包含する |
 | 日程調整専用 | `/api/v1/scheduling/` の空き検索・結果照会・予約 |
 
-通常の API で POST するには `write` キーが必要です。スコープ導入前に発行されたキーは `read` として扱います。日程調整専用 API で POST できるのは `/api/v1/scheduling/bookings` です。操作に必要な権限がない場合は 403 `insufficient_scope` を返し、監査ログに `api_scope_denied` を記録します。
+通常の API で POST するには `write` キーが必要です。スコープ導入前に発行されたキーは `read` として扱います。日程調整専用キーで使える操作はエンドポイント表に記載しています。権限不足の場合は 403 `insufficient_scope` を返し、監査ログに `api_scope_denied` を記録します。
 
 `write` キーは管理者相当の権限を持ちます。詳細は「制約・運用上の注意」を参照してください。
 
@@ -83,8 +83,8 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 2. 接続元が loopback でない → 403 `forbidden`
 3. キーが一致しない → 401 `unauthorized`
 4. 参照・書き込み共通のレート制限を超過 → 429 `rate_limited`
-5. 通常の API で `read` キーによる POST、または日程調整専用 API で GET と予約 POST 以外 → 403 `insufficient_scope`
-6. POST の追加レート制限を超過 → 429 `rate_limited`
+5. キーの用途で許可されていない書き込み → 403 `insufficient_scope`
+6. 書き込みの POST の追加レート制限を超過 → 429 `rate_limited`
 7. 各エンドポイントの入力検証 → 400
 8. Google カレンダー未連携 → 503（空き検索など、連携を必要とする操作。日程調整の予約・結果照会は各エンドポイントの応答を参照）
 
@@ -136,7 +136,7 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 | 参照・書き込みキーの POST | 追加で 10 回 / 60 秒 | API キーのシステム名ごと |
 | 日程調整専用キーの予約 POST | 追加で 10 回 / 60 秒 | 発行した専用キーごと |
 
-- 数え方は 60 秒のスライディングウィンドウです。POST は両方の枠を消費し、GET は書き込み枠を消費しません。
+- 数え方は 60 秒のスライディングウィンドウです。GET と希望時間帯の POST 検索は、参照・書き込み共通の枠だけを消費します。
 - IP ではなくキー単位で数えるため、キーを分けると枠も分かれます。
 - 超過は 429 `rate_limited`。`Retry-After` は付かないため、60 秒待って再試行してください。
 - カウンタはプロセス内メモリに保持します（再起動でリセット）。
@@ -252,13 +252,14 @@ active/held + 時間経過 → expired
 
 ## エンドポイント
 
-日程調整専用の 3 本と、参照・書き込みキーで利用できる 12 本の操作があります。
+日程調整専用キーを使う操作と、通常の参照・書き込みキーを使う操作があります。
 
 | メソッド | パス | 権限 | 説明 |
 |---|---|---|---|
 | GET | [`/api/v1/calendars/google/events`](#get-apiv1calendarsgoogleevents) | read | 指定日（`date`・既定は当日）のイベント一覧 |
 | GET | [`/api/v1/availability`](#get-apiv1availability) | read | 空き候補の検索（`start_date` / `end_date` / `duration_minutes`） |
 | GET | [`/api/v1/scheduling/availability`](#get-apiv1schedulingavailability) | 日程調整専用 | 秘書が提示できる空き候補を検索 |
+| POST | [`/api/v1/scheduling/availability`](#post-apiv1schedulingavailability) | 日程調整専用 | 希望時間帯に絞って空き候補を検索 |
 | GET | [`/api/v1/scheduling/requests/:id`](#get-apiv1schedulingrequestsid) | 日程調整専用 | 元の依頼 ID で予約結果を照会 |
 | POST | [`/api/v1/scheduling/bookings`](#post-apiv1schedulingbookings) | 日程調整専用 | 依頼者が許可した日時の中から 1 枠を予約 |
 | GET | [`/api/v1/tickets`](#get-apiv1tickets) | read | チケット一覧（`status` / `page` / `per` で絞り込み） |
@@ -405,6 +406,26 @@ active/held + 時間経過 → expired
 
 入力不正は 400 `invalid_params`、Google の未連携や認証情報の更新失敗は 503 `provider_not_connected`、検索に必要な予定の取得失敗は 502 `upstream_error` です。
 
+### POST /api/v1/scheduling/availability
+
+日程調整専用キーで、希望時間帯を指定して空き候補を検索します。JSON ボディの必須項目は `start_date`、`end_date`、`duration_minutes`、`windows` です。日付の形式と所要時間の条件は GET と共通で、`duration_minutes` は JSON の整数で指定します。
+
+```json
+{
+  "start_date": "2027-02-02",
+  "end_date": "2027-02-04",
+  "duration_minutes": 30,
+  "windows": [
+    {"starts_at": "2027-02-02T13:00:00+09:00", "ends_at": "2027-02-02T17:00:00+09:00"},
+    {"starts_at": "2027-02-04T09:00:00+09:00", "ends_at": "2027-02-04T12:00:00+09:00"}
+  ]
+}
+```
+
+`windows` は 1〜100 件の配列です。各要素には秒と時差付きの `starts_at` と、それより後の `ends_at` を指定します。時差は `+09:00` や `Z` の形式です。候補の全体が、指定の日付範囲（アプリのタイムゾーン）といずれか一つの時間帯に収まる必要があります。
+
+日付範囲のうち、希望時間帯と重なる日を最大 366 日走査し、先頭 5 営業日まで検索します。上限に達した場合の `unsearched_period` は、未検索の初日と対象範囲の末日を示します。応答の形式、候補の優先順、エラーは GET と共通です。GET や結果照会と同じ毎分 60 回の枠を使います。時間帯を指定せずに検索する場合は GET を使います。
+
 ### GET /api/v1/scheduling/requests/:id
 
 元の空き検索で発行した `request_id` をパスの `:id` に入れ、検索時と同じ有効な日程調整専用キーで予約結果を照会します。結果は 200 で、下の[予約結果の表](#日程調整の予約結果)に従います。結果が未確定なら、元の連携先の予定を確認できたときに状態を更新します。この照会による予定の作成や招待の送信は発生しません。
@@ -425,7 +446,7 @@ active/held + 時間経過 → expired
 | `attendees` | array of strings | | 合意した参加者の確認済みメールアドレス。空要素と大文字・小文字を区別しない重複を除いて最大 50 件。省略時は空配列 |
 | `send_invites` | boolean | | `true` で参加者全員に Google の招待メールを送る。`attendees` に 1 件以上必要。既定は `false` |
 
-日時は `YYYY-MM-DDTHH:MM:SS+09:00` のように秒と時差を付けます。`Z` も指定できます。選択した開始日時または許可された時間帯を、元の検索期間と所要時間に合わせて最新のカレンダーで調べ、優先順で選びます。`windows` の場合は予約枠の全体が 1 つの時間帯に収まる必要があります。許可された日時に空きがなくなった場合は `rejected` になります。
+日時は `YYYY-MM-DDTHH:MM:SS+09:00` のように秒と時差を付けます。`Z` も指定できます。元の検索の日付・希望時間帯と、今回の確定を許可された日時の共通部分を最新のカレンダーで調べ、優先順で選びます。`windows` を使う場合は、候補の全体が確定を許可された一つの時間帯に収まる必要があります。検索時に希望時間帯を指定していた場合は、同じ枠の全体が検索時のいずれか一つの時間帯にも収まる必要があります。許可された日時に空きがなくなった場合は `rejected` になります。
 
 参加者の指定には所有者の「参加者追加・招待を秘書に任せる」設定が必要です。連携時に取得できた所有者のメールアドレスは参加者に加わります。予約条件の項目は表のとおりです。非公開・会議 URL などの指定を追加すると 400 `invalid_params` を返します。
 
@@ -442,7 +463,7 @@ active/held + 時間経過 → expired
 | `cancelled` | SUKESAN で取消済み。`google_deleted: true` は Google 側に予定がないことを記録済み。`false` は削除の確認を保存できていない状態 |
 | `rejected` | 予約を登録できなかった。`reason` に理由を返す |
 | `unknown` | 作成の成否を確認できていない、または保存済みの依頼を読み取れない。元の依頼 ID で照会する。結果が分からない場合は自動登録を止め、管理画面または元のカレンダーで確認する |
-| `conflict` | 予約 POST で試行済みの依頼 ID に異なる内容を送った（`reason: content_mismatch`）、または元の試行の枠が今回の検索期間に収まらない（`reason: original_outside_search`）。自動登録を止め、元の依頼 ID で結果を照会する。元の ID が分からなければ、管理画面か元の Google カレンダーで照合する |
+| `conflict` | 予約 POST で試行済みの依頼 ID に異なる内容を送った（`reason: content_mismatch`）、または元の試行の枠が今回の検索範囲に収まらない（`reason: original_outside_search`）。自動登録を止め、元の依頼 ID で結果を照会する。元の ID が分からなければ、管理画面か元の Google カレンダーで照合する |
 
 `rejected` の `reason` は `booking_disabled`（自動確定が無効）、`calendar_changed`（元の Google 連携を変更または解除済み）、`duration_not_allowed`、`attendees_not_allowed`（参加者追加が委任範囲外）、`unoffered_slot`（提示していない開始日時を指定）、`no_available_slot`（空きがない、または選定枠の開始まで 5 分未満）、`upstream_rejected`（Google が登録を拒否）、`upstream_error`（Google の認証情報や空きの取得に失敗）、`request_expired`（予約処理中に期限切れ）のいずれかです。
 
@@ -450,7 +471,7 @@ active/held + 時間経過 → expired
 
 試行を記録した依頼 ID に同じ内容を送ると、保存された結果を返すか、元の Google 連携先で結果を照合します。日時の時差表記や配列の順序が異なっても、同じ内容として扱います。予定・招待・通知を再作成しません。
 
-先行する予約の結果が未確認だった間に、有効な依頼 ID に予約の試行がまだ記録されていなければ、その ID で同じ内容を送ったときに元の試行に結び付けます。照合にはキー・Google 連携・所要時間・正規化した依頼内容を使います。元の枠全体が今回の検索期間に収まれば、元の依頼が先に確定していてもその結果を返します。範囲外なら新しい ID の予約・結果照会で `original_outside_search` を返します。元の予約が確定してから行った検索は、通常どおり別の依頼として扱います。
+先行する予約の結果が未確認だった間に、有効な依頼 ID に予約の試行がまだ記録されていなければ、その ID で同じ内容を送ったときに元の試行に結び付けます。照合にはキー・Google 連携・所要時間・正規化した依頼内容を使います。元の枠全体が今回の検索の日付範囲と希望時間帯（指定した場合）に収まれば、元の依頼が先に確定していてもその結果を返します。範囲外なら新しい ID の予約・結果照会で `original_outside_search` を返します。元の予約が確定してから行った検索は、通常どおり別の依頼として扱います。
 
 新しい ID には元の試行と同じ有効期限を適用します。同じ内容を初めて送る時点で元の試行の記録から 30 日が経過していれば、その予約 POST と以後の結果照会は 404 `not_found` です。初回の予約 POST で、旧形式の記録から元の試行の日時を確認できない場合は `unknown` を返します。
 
@@ -913,14 +934,14 @@ Idempotency-Key: yamada-20260805-1000
 | `invalid_date` | 400 | `date` の形式が不正 | `GET /api/v1/calendars/google/events` のみ |
 | `unauthorized` | 401 | `Authorization: Bearer` が無い・一致するキーが無い | 全エンドポイント（監査ログ `api_auth_failed`） |
 | `forbidden` | 403 | 接続元が loopback でない | 全エンドポイント |
-| `insufficient_scope` | 403 | キーにその操作を許可していない | 参照キーで POST、日程調整専用 API で GET と予約 POST 以外（監査ログ `api_scope_denied`） |
+| `insufficient_scope` | 403 | キーにその操作を許可していない | 参照キーでの POST など（監査ログ `api_scope_denied`） |
 | `not_found` | 404 | API キーが未発行、短縮 ID・依頼 ID が不明、`slot_starts_at` が保存候補に無い、未定義のパス・メソッド | 全エンドポイント |
 | `ambiguous_id` | 409 | 同じ短縮 ID に複数のチケットが一致し、対象を特定できない | パスでチケットの短縮 ID を受け取る操作 |
 | `slot_taken` | 409 | 空き再検証で枠が使えない、または決定する候補の `[仮ブロック]` が削除・移動されている | `POST /api/v1/bookings`、`POST /api/v1/holds`、`POST /api/v1/holds/:id/confirm` |
 | `invalid_state` | 409 | チケットの状態が操作と合わない | `revoke`、`bookings/:id/cancel`、`holds/:id/*` |
 | `calendar_connection_mismatch` | 409 | 仮押さえを作成した Google 連携先を確認できない | `POST /api/v1/holds/:id/confirm` |
 | `idempotency_conflict` | 409 | 過去の予約で使った `Idempotency-Key` | `POST /api/v1/bookings` |
-| `rate_limited` | 429 | レート制限超過（60 回/分、POST は追加で 10 回/分） | 全エンドポイント |
+| `rate_limited` | 429 | レート制限超過（60 回/分、書き込みの POST は追加で 10 回/分） | 全エンドポイント |
 | `upstream_error` | 502 | Google API 呼び出しに失敗した、または空きの確認に必要な記録を読み取れない（詳細は応答に出さない） | events / availability / scheduling/availability / bookings / holds |
 | `provider_not_connected` | 503 | Google カレンダーが未連携、またはトークン更新に失敗している | events / availability / scheduling/availability / bookings / holds など連携を必要とする操作 |
 | `ticket_lookup_unavailable` | 503 | 短縮 ID の判定に必要な記録を読み取れない | パスでチケットの短縮 ID を受け取る操作 |

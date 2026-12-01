@@ -1,17 +1,17 @@
 # frozen_string_literal: true
 
 require "mcp"
-require "time"
 require_relative "scheduling_availability_client"
+require_relative "scheduling_time_windows"
 
 module SchedulingMcpSchemas
   DATE_PATTERN = SchedulingAvailabilityClient::DATE_PATTERN
-  CLOCK_PATTERN = "(?:[01][0-9]|2[0-3]):[0-5][0-9]"
-  TIMESTAMP_PATTERN = "#{DATE_PATTERN}T#{CLOCK_PATTERN}:[0-5][0-9](?:Z|[+-]#{CLOCK_PATTERN})".freeze
   # SDK の検証で ^ と $ が行の境界にも一致するため、改行を明示的に拒否する。
   SINGLE_LINE = { not: { pattern: "[\\r\\n\\u2028\\u2029]" } }.freeze
   DATE = SINGLE_LINE.merge(type: "string", format: "date", pattern: "^#{DATE_PATTERN}$").freeze
-  TIMESTAMP = SINGLE_LINE.merge(type: "string", format: "date-time", pattern: "^#{TIMESTAMP_PATTERN}$").freeze
+  TIMESTAMP = SINGLE_LINE.merge(
+    type: "string", format: "date-time", pattern: "^#{SchedulingTimeWindows::TIMESTAMP_PATTERN}$"
+  ).freeze
   DURATION = { type: "integer", minimum: 15, multipleOf: 15 }.freeze
   REQUEST_ID = SINGLE_LINE.merge(type: "string", pattern: "^#{SchedulingAvailabilityClient::REQUEST_ID_PATTERN}$").freeze
   PERIOD = {
@@ -19,6 +19,10 @@ module SchedulingMcpSchemas
     properties: { start_date: DATE, end_date: DATE }
   }.freeze
   SLOT = { starts_at: TIMESTAMP, ends_at: TIMESTAMP }.freeze
+  WINDOWS = {
+    type: "array", minItems: 1, maxItems: SchedulingTimeWindows::MAX_WINDOWS,
+    items: { type: "object", required: %w[starts_at ends_at], additionalProperties: false, properties: SLOT }
+  }.freeze
   QUERY_FIELDS = %w[start_date end_date duration_minutes].freeze
   QUERY_REASONS = %w[auto_confirm_disabled duration_not_allowed booking_unavailable].freeze
   REJECTION_REASONS = %w[booking_disabled request_expired calendar_changed duration_not_allowed attendees_not_allowed
@@ -29,10 +33,11 @@ module SchedulingMcpSchemas
     additionalProperties: false,
     oneOf: [
       { required: QUERY_FIELDS, not: { required: ["request_id"] } },
-      { required: ["request_id"], not: { anyOf: QUERY_FIELDS.map { |key| { required: [key] } } } }
+      { required: ["request_id"], not: { anyOf: [*QUERY_FIELDS, "windows"].map { |key| { required: [key] } } } }
     ],
     properties: {
       start_date: DATE, end_date: DATE, duration_minutes: DURATION,
+      windows: WINDOWS.merge(description: "希望時間帯の開始・終了を時差付きで指定します。各候補は一つの時間帯に収まります。"),
       request_id: REQUEST_ID.merge(description: "予約結果の照会には、元の検索で発行された依頼 ID だけを指定します。")
     }
   )
@@ -73,11 +78,9 @@ module SchedulingMcpSchemas
         type: "array", minItems: 1, maxItems: 100, items: TIMESTAMP,
         description: "依頼者が選んだ候補の開始日時だけを、時差付きで列挙します。"
       },
-      windows: {
-        type: "array", minItems: 1, maxItems: 100,
-        items: { type: "object", required: %w[starts_at ends_at], additionalProperties: false, properties: SLOT },
+      windows: WINDOWS.merge(
         description: "依頼者が確定を許可した時間帯の開始・終了を、時差付きで指定します。各候補は一つの時間帯に収まります。"
-      },
+      ),
       attendees: {
         type: "array", maxItems: 50, items: { type: "string", format: "email", maxLength: 254 },
         description: "合意した参加者の確認済みメールアドレス。アドレスの推測や転送メールの CC からの自動追加は行いません。"
@@ -96,15 +99,9 @@ module SchedulingMcpSchemas
     }
   end
 
-  def self.parse_timestamp(value)
-    raise ArgumentError unless value.match?(/\A#{TIMESTAMP_PATTERN}\z/)
-
-    Date.iso8601(value[0, 10], Date::GREGORIAN)
-    Time.iso8601(value)
-  end
-
   def self.validate_interval(starts_at, ends_at)
-    raise ArgumentError unless parse_timestamp(starts_at) < parse_timestamp(ends_at)
+    raise ArgumentError unless SchedulingTimeWindows.parse_timestamp(starts_at) <
+                               SchedulingTimeWindows.parse_timestamp(ends_at)
   end
 
   BOOKING_DETAILS = SLOT.merge(booking_id: SINGLE_LINE.merge(type: "string", pattern: "^~[0-9a-f]{8}$")).freeze

@@ -1,9 +1,10 @@
 # frozen_string_literal: true
 
+require_relative "../lib/scheduling_time_windows"
+
 # 同じ合意の再送は、配列の順番や時差表記が違っても同じ値で照合する。
 module SchedulingBookingParams
   FIELDS = %w[request_id requester_name title selected_starts windows attendees send_invites].freeze
-  TIMESTAMP = /\A\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)\z/
   MAX_CHOICES = 100
 
   def scheduling_intent!(body)
@@ -32,12 +33,10 @@ module SchedulingBookingParams
       return { "selected_starts" => choices.map { |value| scheduling_timestamp!(value) }.uniq.sort }
     end
 
-    scheduling_windows!(body["windows"])
-  end
-
-  def scheduling_windows!(choices)
-    windows = choice_array!(choices).map { |choice| scheduling_window!(choice) }
-    { "windows" => windows.uniq.sort_by { |window| window.values_at("starts_at", "ends_at") } }
+    windows = SchedulingTimeWindows.parse(body["windows"])
+    { "windows" => SchedulingTimeWindows.dump(windows) }
+  rescue ArgumentError
+    invalid_agreement!
   end
 
   def choice_array!(choices)
@@ -45,18 +44,8 @@ module SchedulingBookingParams
     choices
   end
 
-  def scheduling_window!(window)
-    invalid_agreement! unless window.is_a?(Hash) && window.keys.sort == %w[ends_at starts_at]
-    first = scheduling_timestamp!(window["starts_at"])
-    last = scheduling_timestamp!(window["ends_at"])
-    invalid_agreement! unless first < last
-    { "starts_at" => first, "ends_at" => last }
-  end
-
   def scheduling_timestamp!(value)
-    invalid_agreement! unless value.is_a?(String) && TIMESTAMP.match?(value)
-    Date.iso8601(value[0, 10], Date::GREGORIAN)
-    Time.iso8601(value).utc.iso8601
+    SchedulingTimeWindows.parse_timestamp(value).utc.iso8601
   rescue ArgumentError
     invalid_agreement!
   end

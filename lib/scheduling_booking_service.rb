@@ -48,7 +48,7 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
     @on_confirmation = on_confirmation
   end
 
-  def issue(start_date:, end_date:, duration_minutes:, slots:, booking_available: true)
+  def issue(start_date:, end_date:, duration_minutes:, slots:, booking_available: true, windows: nil)
     return new_request_id(stored: false) unless SCHEDULING_BOOKING_ENABLED && booking_available
 
     request_id = new_request_id(stored: true)
@@ -58,6 +58,7 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
       "scheduling_duration_minutes" => duration_minutes,
       "scheduling_offered_starts" => slots.map { |slot| slot.starts_at.getutc.iso8601 }
     }
+    attrs["scheduling_search_windows"] = SchedulingTimeWindows.dump(windows) if windows
     save_request(request_id, attrs) ? request_id : new_request_id(stored: false)
   end
 
@@ -294,17 +295,23 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
   end
 
   def original_slot_in_search?(original, ticket)
-    first = Date.iso8601(ticket.fetch("scheduling_start_date"))
-    last = Date.iso8601(ticket.fetch("scheduling_end_date")) + 1
+    first, last = search_dates(ticket)
     starts_at, ends_at = original.values_at("slot_start", "slot_end").map { |value| Time.iso8601(value.to_s) }
     raise ArgumentError unless starts_at < ends_at
 
-    local_day_start(first) <= starts_at && ends_at <= local_day_start(last)
+    return false unless local_day_start(first) <= starts_at && ends_at <= local_day_start(last + 1)
+
+    windows = search_windows(ticket)
+    windows.nil? || SchedulingTimeWindows.cover?(windows, starts_at, ends_at)
   rescue ArgumentError, KeyError
     raise StorageUnavailable, cause: nil
   end
 
   def local_day_start(date) = Time.local(date.year, date.month, date.day)
+
+  def search_dates(ticket)
+    ticket.fetch_values("scheduling_start_date", "scheduling_end_date").map { |value| Date.iso8601(value) }
+  end
 
   def policy_rejection(ticket, intent)
     return "booking_disabled" unless @policy.auto_confirm?
@@ -323,24 +330,43 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
     @connection_id && ticket["scheduling_connection_id"] == @connection_id
   end
 
+  def search_windows(ticket)
+    return unless ticket.key?("scheduling_search_windows")
+
+    SchedulingTimeWindows.parse(ticket.fetch("scheduling_search_windows"))
+  rescue ArgumentError
+    raise StorageUnavailable, cause: nil
+  end
+
   def search_allowed(ticket, intent)
-    starts = intent["selected_starts"]&.map { |value| Time.iso8601(value) }
+    duration = ticket.fetch("scheduling_duration_minutes")
+    start_date, end_date = search_dates(ticket)
     search = SchedulingAvailabilitySearch.new(
       settings: @settings, calendar_client: calendar_client, pending_events: method(:pending_events)
     )
     search.search_allowed(
-      start_date: Date.iso8601(ticket.fetch("scheduling_start_date")),
-      end_date: Date.iso8601(ticket.fetch("scheduling_end_date")),
-      duration_minutes: ticket.fetch("scheduling_duration_minutes"),
-      allowed_starts: starts, allowed_windows: allowed_windows(intent), now: now
+      start_date:, end_date:, duration_minutes: duration, now: now,
+      **booking_constraints(intent, search_windows(ticket), duration)
     )
+  rescue StorageUnavailable
+    raise
   rescue StandardError => e
     warn "[SchedulingBookingService] 空き枠の再検索失敗: #{e.class}"
     nil
   end
 
-  def allowed_windows(intent)
-    intent["windows"]&.map { |window| window.values_at("starts_at", "ends_at").map { |value| Time.iso8601(value) } }
+  def booking_constraints(intent, search_windows, duration)
+    if intent.key?("selected_starts")
+      starts = intent.fetch("selected_starts").map { |value| Time.iso8601(value) }
+      if search_windows
+        starts.select! { |start| SchedulingTimeWindows.cover?(search_windows, start, start + (duration * 60)) }
+      end
+      return { allowed_starts: starts }
+    end
+
+    agreed_windows = SchedulingTimeWindows.parse(intent.fetch("windows"))
+    allowed = search_windows ? SchedulingTimeWindows.intersect(search_windows, agreed_windows) : agreed_windows
+    { allowed_windows: allowed }
   end
 
   def unsearched_period(found)

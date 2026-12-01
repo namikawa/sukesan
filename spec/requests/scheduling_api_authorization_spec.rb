@@ -29,6 +29,10 @@ RSpec.describe "日程調整 API の認証と権限" do
       get path, {}, auth(key)
       expect(last_response.status).to eq(401)
       expect(error_code).to eq("unauthorized")
+
+      post path, "{}", auth(key).merge("CONTENT_TYPE" => "application/json")
+      expect(last_response.status).to eq(401)
+      expect(error_code).to eq("unauthorized")
     end
   end
 
@@ -78,11 +82,7 @@ RSpec.describe "日程調整 API の認証と権限" do
     expect(error_code).to eq("not_found")
   end
 
-  it "専用キーで書き込みできるのは予約登録の入口だけ" do
-    post path, {}, auth(scheduling_key)
-    expect(last_response.status).to eq(403)
-    expect(error_code).to eq("insufficient_scope")
-
+  it "検索パスに PUT する権限は専用キーにもない" do
     put path, {}, auth(scheduling_key)
     expect(last_response.status).to eq(403)
     expect(error_code).to eq("insufficient_scope")
@@ -94,12 +94,37 @@ RSpec.describe "日程調整 API の認証と権限" do
     get path, { api_key: scheduling_key }
     expect(last_response.status).to eq(401)
     expect(error_code).to eq("unauthorized")
+
+    post "#{path}?api_key=#{scheduling_key}", "{}", "CONTENT_TYPE" => "application/json"
+    expect(last_response.status).to eq(401)
+    expect(error_code).to eq("unauthorized")
   end
 
   it "転送ヘッダにかかわらず接続元をループバックに限定する" do
     get path, {}, auth(scheduling_key).merge("REMOTE_ADDR" => "203.0.113.10", "HTTP_X_FORWARDED_FOR" => "127.0.0.1")
     expect(last_response.status).to eq(403)
     expect(error_code).to eq("forbidden")
+
+    headers = auth(scheduling_key).merge("REMOTE_ADDR" => "203.0.113.10", "HTTP_X_FORWARDED_FOR" => "127.0.0.1",
+                                         "CONTENT_TYPE" => "application/json")
+    post path, "{}", headers
+    expect(last_response.status).to eq(403)
+    expect(error_code).to eq("forbidden")
+  end
+
+  it "時間帯を指定する POST は GET と照会の回数制限を共有し、書き込みの制限を消費しない" do
+    headers = auth(scheduling_key).merge("CONTENT_TYPE" => "application/json")
+
+    59.times do
+      post path, "{}", headers
+      expect(last_response.status).to eq(400)
+    end
+    post "/api/v1/scheduling/bookings", "{}", headers
+    expect(last_response.status).to eq(400)
+
+    get path, {}, auth(scheduling_key)
+    expect(last_response.status).to eq(429)
+    expect(error_code).to eq("rate_limited")
   end
 
   it "専用キーと同じラベルの従来キーには別々の回数制限を適用する" do

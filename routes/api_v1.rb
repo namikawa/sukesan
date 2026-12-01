@@ -35,7 +35,7 @@ before "/api/*" do
   if scheduling
     if request.post? && request.path_info == "/api/v1/scheduling/bookings"
       api_error!(429, "rate_limited", "書き込みが多すぎます。") unless API_WRITE_LIMITER.allow?(limit_key)
-    elsif !request.get?
+    elsif !request.get? && !(request.post? && request.path_info == "/api/v1/scheduling/availability")
       AuditLog.record(:api_scope_denied, ip: remote_addr, target: @api_label)
       api_error!(403, "insufficient_scope", "日程調整専用キーではこの操作を利用できません。")
     end

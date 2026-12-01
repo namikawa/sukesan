@@ -2,6 +2,7 @@
 
 require_relative "availability_search"
 require_relative "scheduling_policy"
+require_relative "scheduling_time_windows"
 
 class SchedulingAvailabilitySearch < AvailabilitySearch
   Result = Struct.new(:slots, :unsearched_start_date, :unsearched_end_date, keyword_init: true)
@@ -49,7 +50,7 @@ class SchedulingAvailabilitySearch < AvailabilitySearch
   def permitted_dates(period, starts, windows)
     return permitted_start_dates(period, starts) if starts
 
-    ranges = windows.filter_map { |start, finish| intersect_dates(period, start, finish) }
+    ranges = windows.filter_map { |start, finish| intersect_dates(period, start, finish) }.uniq
     dates = ranges.sort_by(&:begin).lazy.flat_map(&:lazy).uniq
     [dates, ranges.map(&:end).max]
   end
@@ -82,7 +83,7 @@ class SchedulingAvailabilitySearch < AvailabilitySearch
   def permitted_slot?(slot, starts, windows)
     return starts.include?(slot.starts_at) if starts
 
-    windows.any? { |start, finish| start <= slot.starts_at && slot.ends_at <= finish }
+    SchedulingTimeWindows.cover?(windows, slot.starts_at, slot.ends_at)
   end
 
   def prioritized(slots)

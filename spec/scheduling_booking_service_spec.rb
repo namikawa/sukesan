@@ -37,8 +37,8 @@ RSpec.describe SchedulingBookingService do
     described_class.new(**options, **overrides)
   end
 
-  def issue_request(issuer: service, end_date: starts_at.to_date, duration: 30, slots: [offered])
-    issuer.issue(start_date: starts_at.to_date, end_date: end_date, duration_minutes: duration, slots: slots)
+  def issue_request(issuer: service, end_date: starts_at.to_date, duration: 30, slots: [offered], windows: nil)
+    issuer.issue(start_date: starts_at.to_date, end_date:, duration_minutes: duration, slots:, windows:)
   end
 
   def booking(subject = service, request: request_id, agreement: intent, &)
@@ -183,6 +183,65 @@ RSpec.describe SchedulingBookingService do
 
     expect(booking(request: request, agreement: agreement)).to include("status" => "confirmed",
                                                                        "starts_at" => later.iso8601)
+  end
+
+  it "検索窓と確定を許可された時間帯の共通部分で、空き枠を再計算する" do
+    request = issue_request(windows: [[starts_at, ends_at + 1800]])
+    agreement = window_intent.merge(
+      "windows" => [{ "starts_at" => (starts_at - 3600).iso8601, "ends_at" => (ends_at + 3600).iso8601 }]
+    )
+    busy = GoogleSchedulingEvents::Event.new(starts_at:, ends_at:, all_day: false)
+    allow(calendar).to receive(:list_events).and_return([busy])
+    allow_create
+
+    expect(booking(request:, agreement:)).to include(
+      "status" => "confirmed", "starts_at" => ends_at.iso8601, "ends_at" => (ends_at + 1800).iso8601
+    )
+  end
+
+  it "検索窓の外側や一部だけが検索窓に重なる枠を予約しない" do
+    request = issue_request(windows: [[starts_at - 1800, starts_at + (15 * 60)]])
+    expect(calendar).not_to receive(:create_event)
+
+    expect(booking(request:, agreement: window_intent)).to eq("status" => "rejected", "reason" => "no_available_slot")
+  end
+
+  it "希望時間帯を含む第6営業日の合意でも、その日を検索窓との共通部分から調べ直す" do
+    later = starts_at + (7 * 86_400)
+    windows = [0, 1, 2, 3, 4, 7].map do |offset|
+      shift = offset * 86_400
+      [starts_at + shift, ends_at + shift]
+    end
+    request = issue_request(end_date: later.to_date, windows:)
+    agreement = window_intent.merge(
+      "windows" => [{ "starts_at" => later.iso8601, "ends_at" => (later + 3600).iso8601 }]
+    )
+    allow_create
+
+    expect(booking(request:, agreement:)).to include("status" => "confirmed", "starts_at" => later.iso8601)
+  end
+
+  it "希望時間帯に収まっても、提示していない開始日時を個別指定で予約しない" do
+    request = issue_request(windows: [[starts_at, ends_at + 1800]])
+    agreement = intent.merge("selected_starts" => [ends_at.getutc.iso8601])
+    expect(calendar).not_to receive(:list_events)
+    expect(calendar).not_to receive(:create_event)
+
+    expect(booking(request:, agreement:)).to eq("status" => "rejected", "reason" => "unoffered_slot")
+  end
+
+  it "保存した検索の時間帯が破損していれば、期間だけで再検索しない" do
+    request = issue_request(windows: [[starts_at, ends_at]])
+    saved = record(request)
+    expect(calendar).not_to receive(:list_events)
+    expect(calendar).not_to receive(:create_event)
+
+    [nil, [], [{ "starts_at" => starts_at.iso8601, "ends_at" => "invalid" }]].each do |corrupt|
+      allow(TicketStore).to receive(:find_scheduling)
+        .with(saved.fetch("token"), now:).and_return(saved.merge("scheduling_search_windows" => corrupt))
+      expect(booking(request:, agreement: window_intent)).to eq("status" => "unknown")
+      expect(booking(request:, agreement: intent)).to eq("status" => "unknown")
+    end
   end
 
   it "自動確定の停止を反映し、設定や連携先が変わっても確認済みの結果は見られる" do
@@ -652,6 +711,28 @@ RSpec.describe SchedulingBookingService do
     expect(service.lookup(request_id: duplicate)).to eq(conflict)
     expect(booking(request: duplicate, agreement: wide)).to eq(conflict)
     expect(ticket["status"]).to eq("scheduling_pending")
+  end
+
+  it "原本の枠が新しい依頼の希望時間帯に全体で収まらなければ、同日でも競合を返す" do
+    leave_pending(agreement: window_intent)
+    duplicate = issue_request(slots: [], windows: [[starts_at + 900, ends_at + 1800]])
+    expect(calendar).not_to receive(:create_event)
+    expect(calendar).not_to receive(:get_event)
+
+    conflict = { "status" => "conflict", "reason" => "original_outside_search" }
+    expect(booking(request: duplicate, agreement: window_intent)).to eq(conflict)
+    expect(service.lookup(request_id: duplicate)).to eq(conflict)
+  end
+
+  it "原本の枠が新しい希望時間帯にも収まれば、元の記録で予約結果を照会する" do
+    leave_pending(agreement: window_intent)
+    duplicate = issue_request(slots: [], windows: [[starts_at, ends_at]])
+    allow(calendar).to receive(:get_event).with(ticket.fetch("event_id")).and_return(google_event)
+    expect(calendar).not_to receive(:create_event)
+
+    confirmed = booking(request: duplicate, agreement: window_intent)
+    expect(confirmed).to include("status" => "confirmed", "starts_at" => starts_at.iso8601)
+    expect(service.lookup(request_id: duplicate)).to eq(confirmed)
   end
 
   it "原本にアクセスできなくても紐付けた依頼で再送信せず、照会と同じ内容の再送を結果不明とする" do
