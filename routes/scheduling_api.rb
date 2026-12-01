@@ -31,21 +31,36 @@ helpers do
 
   # キーや所有者の設定の変更が先に完了した場合は、ロック待ちのリクエストにも適用する。
   def with_scheduling_request
+    confirmed = nil
     BOOKING_LOCK.synchronize do
       current = SettingsStore.load
       _, entry = authenticate_api_key(stored_api_keys(current, field: ApiHelpers::SCHEDULING_API_KEY_FIELD))
       api_error!(401, "unauthorized", "日程調整専用キーが失効しました。") unless entry && entry["id"] == @scheduling_api_key_id
-      connection_id, admin_email = scheduling_google_connection
-      calendar = -> { scheduling_calendar(connection_id) }
-      service = SchedulingBookingService.new(
-        key_id: @scheduling_api_key_id, settings: current, calendar_client: calendar,
-        connection_id: connection_id, admin_email: admin_email,
-        on_confirmation: method(:audit_scheduling_booking)
-      )
+      service, calendar = scheduling_booking_service(current, @scheduling_api_key_id,
+                                                     on_confirmation: method(:audit_scheduling_booking)) do |ticket|
+        confirmed = ticket if ticket.dig("scheduling_intent", "conversation_id")
+      end
       yield service, current, calendar
     end
   rescue SchedulingBookingService::NotFound
     halt 404
+  ensure
+    notify_scheduling_booking(confirmed) if confirmed
+  end
+
+  def scheduling_booking_service(current, key_id, on_confirmation: nil, &on_confirmed_ticket)
+    connection_id, admin_email = scheduling_google_connection
+    calendar = -> { scheduling_calendar(connection_id) }
+    service = SchedulingBookingService.new(
+      key_id:, settings: current, calendar_client: calendar, connection_id:, admin_email:,
+      on_confirmation:, on_confirmed_ticket:
+    )
+    [service, calendar]
+  end
+
+  def notify_scheduling_booking(ticket)
+    notify_booking_created(requester: ticket.fetch("requester"), title: ticket.fetch("title"), via: @api_label,
+                           slot_label: slack_slot_label(ticket.fetch("slot_start"), ticket.fetch("slot_end")))
   end
 
   def scheduling_calendar(connection_id)
@@ -155,8 +170,7 @@ post "/api/v1/scheduling/bookings" do
     audit_scheduling_booking(audit_id, result_status)
   end
   if created
-    notify_booking_created(requester: created.fetch("requester"), title: created.fetch("title"), via: @api_label,
-                           slot_label: slack_slot_label(created.fetch("slot_start"), created.fetch("slot_end")))
+    notify_scheduling_booking(created)
     status 201
   end
   api_json(result.merge("request_id" => body["request_id"]))

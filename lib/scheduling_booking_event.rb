@@ -27,11 +27,16 @@ class SchedulingBookingEvent
     :unknown
   end
 
-  def registered?
-    matches?(@calendar_client.get_event(@id))
+  def registered? = state == :confirmed
+
+  def state
+    event = @calendar_client.get_event(@id)
+    return :missing if event.nil? || (event.is_a?(Hash) && event["id"] == @id && event["status"] == "cancelled")
+
+    matches?(event) ? :confirmed : :unknown
   rescue StandardError => e
     warn "[SchedulingBookingEvent] 予約結果の照会失敗: #{e.class}"
-    false
+    :unknown
   end
 
   private

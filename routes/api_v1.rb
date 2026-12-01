@@ -33,9 +33,13 @@ before "/api/*" do
   api_error!(429, "rate_limited", "リクエストが多すぎます。しばらく時間をおいてください。") unless API_LIMITER.allow?(limit_key)
 
   if scheduling
-    if request.post? && request.path_info == "/api/v1/scheduling/bookings"
+    conversation_path = "/api/v1/scheduling/conversations"
+    conversation_write = request.path_info == conversation_path ||
+                         %r{\A#{conversation_path}/conversation_[0-9a-f]{64}/actions\z}.match?(request.path_info)
+    if request.post? && (conversation_write || request.path_info == "/api/v1/scheduling/bookings")
       api_error!(429, "rate_limited", "書き込みが多すぎます。") unless API_WRITE_LIMITER.allow?(limit_key)
-    elsif !request.get? && !(request.post? && request.path_info == "/api/v1/scheduling/availability")
+    elsif !request.get? && !(request.post? && ["/api/v1/scheduling/availability",
+                                               "#{conversation_path}/resolve"].include?(request.path_info))
       AuditLog.record(:api_scope_denied, ip: remote_addr, target: @api_label)
       api_error!(403, "insufficient_scope", "日程調整専用キーではこの操作を利用できません。")
     end
@@ -408,3 +412,4 @@ post "/api/v1/holds/:id/cancel" do
 end
 
 require_relative "scheduling_api"
+require_relative "scheduling_conversations"

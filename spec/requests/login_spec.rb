@@ -48,6 +48,13 @@ RSpec.describe "管理者ログイン" do
       expect(last_response.headers["Location"]).to end_with("/tickets")
     end
 
+    it "日程調整の承認ページにログインすると、指定した案件に戻る" do
+      path = "/admin/scheduling/conversations/conversation_#{'a' * 64}/approval"
+      post "/settings/login", authenticity_token: csrf_token,
+                              password: ENV.fetch("ADMIN_PASSWORD"), return_to: path
+      expect(URI(last_response.headers.fetch("Location")).path).to eq(path)
+    end
+
     it "許可リスト外の return_to は /admin にフォールバックする（open redirect 防止）" do
       ["https://evil.example", "//evil.example", "/t/xxx", "/admin?x=1", ""].each do |value|
         post "/settings/login", authenticity_token: csrf_token,

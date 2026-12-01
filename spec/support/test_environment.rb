@@ -11,6 +11,7 @@ require_relative "../../lib/stores/file_settings_store"
 module TestEnvironment
   ROOT = Dir.mktmpdir("sukesan-spec-")
   TICKETS_DIR = File.join(ROOT, "tickets")
+  SCHEDULING_CONVERSATIONS_DIR = File.join(ROOT, "scheduling_conversations")
   SETTINGS_PATH = File.join(ROOT, "settings.json")
   TOKEN_PATHS = {
     google: File.join(ROOT, "google_token.json"),
@@ -25,7 +26,7 @@ module TestEnvironment
   end
 
   def self.reset!
-    FileUtils.rm_rf(TICKETS_DIR)
+    FileUtils.rm_rf([TICKETS_DIR, SCHEDULING_CONVERSATIONS_DIR])
     FileUtils.rm_f([SETTINGS_PATH, *TOKEN_PATHS.values])
   end
 end
@@ -37,7 +38,8 @@ ENV.update(
   "GOOGLE_CLIENT_ID" => "test-google-client-id", "GOOGLE_CLIENT_SECRET" => "test-google-client-secret",
   "MS_CLIENT_ID" => "test-ms-client-id", "MS_CLIENT_SECRET" => "test-ms-client-secret",
   "MS_TENANT_ID" => "common", "HTTP_OPEN_TIMEOUT" => "5", "HTTP_READ_TIMEOUT" => "15",
-  "TICKETS_DIR" => TestEnvironment::TICKETS_DIR
+  "TICKETS_DIR" => TestEnvironment::TICKETS_DIR,
+  "SCHEDULING_CONVERSATIONS_DIR" => TestEnvironment::SCHEDULING_CONVERSATIONS_DIR
 )
 %w[LOG_FILE APP_BASE_URL APP_TRUST_PROXY SLACK_WEBHOOK_URL SLACK_MENTION].each { |key| ENV.delete(key) }
 BCrypt::Engine.cost = BCrypt::Engine::MIN_COST

@@ -12,10 +12,22 @@ class SchedulingAvailabilityClient # rubocop:disable Metrics/ClassLength
   class RedirectError < RequestError; end
   class BookingHTTPError < RequestError; end
 
+  class ConversationHTTPError < RequestError
+    CONFLICT_CODES = %w[booking_not_delegated].freeze
+
+    attr_reader :code
+
+    def initialize(status = nil, code: nil)
+      @code = CONFLICT_CODES.find { |allowed| allowed == code } if status == "409"
+      super(status)
+    end
+  end
+
   HOST = "127.0.0.1"
   API_PATH = "/api/v1/scheduling"
   DATE_PATTERN = "[0-9]{4}-[0-9]{2}-[0-9]{2}"
   REQUEST_ID_PATTERN = "availability_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+  CONVERSATION_ID_PATTERN = "conversation_[0-9a-f]{64}"
   KEY_PATTERN = /\A[0-9a-f]{64}(?:\r?\n)?\z/
   INVALID_RESPONSE = "SUKESAN API の空き検索結果を読み取れませんでした。"
   REDIRECT_MESSAGE = "SUKESAN API がリダイレクトを返しました。接続方式とポートを確認してください。"
@@ -64,7 +76,50 @@ class SchedulingAvailabilityClient # rubocop:disable Metrics/ClassLength
     send_request(request) { |response| handle_booking_response(response, %w[200 201]) }
   end
 
+  def start_conversation(arguments)
+    conversation_response(json_post("#{API_PATH}/conversations", arguments))
+  end
+
+  def get_conversation(id:)
+    request = Net::HTTP::Get.new(conversation_path(id), request_headers)
+    conversation_response(request)
+  end
+
+  def resolve_conversation(arguments)
+    conversation_response(json_post("#{API_PATH}/conversations/resolve", arguments))
+  end
+
+  def advance_conversation(id:, operation:)
+    conversation_response(json_post("#{conversation_path(id)}/actions", operation))
+  end
+
   private
+
+  def conversation_path(id)
+    raise RequestError unless id.is_a?(String) && /\A#{CONVERSATION_ID_PATTERN}\z/.match?(id)
+
+    "#{API_PATH}/conversations/#{id}"
+  end
+
+  def conversation_response(request)
+    send_request(request) do |response|
+      raise ConversationHTTPError.new(response.code, code: conflict_code(response)) unless response.is_a?(Net::HTTPOK)
+
+      parse_json(response)
+    end
+  rescue JSON::ParserError
+    raise RequestError, cause: nil
+  end
+
+  def conflict_code(response)
+    return unless response.code == "409"
+
+    data = parse_json(response)
+    error = data["error"] if data.is_a?(Hash)
+    error["code"] if error.is_a?(Hash)
+  rescue JSON::ParserError, *NETWORK_ERRORS
+    nil
+  end
 
   def request_headers = { "Accept" => "application/json", "Authorization" => "Bearer #{@key}" }
 

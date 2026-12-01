@@ -79,6 +79,73 @@ RSpec.describe "SUKESAN MCP stdio" do
     end
   end
 
+  context "会話ツールを有効にした場合" do
+    let(:conversation_id) { "conversation_#{'a' * 64}" }
+    let(:conversation_path) { "/api/v1/scheduling/conversations" }
+    let(:contact) { { account: "mail:owner@example.test", peer: "other@example.test" } }
+    let(:initial) { contact.merge(requester_name: "依頼者", title: "相談", duration_minutes: 30) }
+    let(:snapshot) do
+      initial.transform_keys(&:to_s).merge("id" => conversation_id, "status" => "started", "version" => 1)
+    end
+    let(:awaiting_reply) do
+      offer = { "message_id" => "proposal", "request_id" => request_id, "expires_at" => starts_at,
+                "slots" => [{ "starts_at" => starts_at, "ends_at" => ends_at }] }
+      snapshot.merge("status" => "awaiting_reply", "version" => 4, "thread_id" => "thread", "offer" => offer)
+    end
+
+    it "開始・ID照会・着信からの解決・進行を、同じローカル API と専用キーで実行する" do
+      with_mcp("SUKESAN_MCP_CONVERSATIONS" => "1") do |stdin, stdout|
+        tools = rpc(stdin, stdout, 2, "tools/list").fetch("tools")
+        expect(tools.map { |tool| tool["name"] }).to eq(
+          %w[search_availability book_schedule start_scheduling_conversation get_scheduling_conversation
+             advance_scheduling_conversation]
+        )
+        cases = conversation_calls
+        cases.each_with_index do |(name, arguments, method, path, expected_body, result), index|
+          with_api_response(result) do |request|
+            response = rpc(stdin, stdout, index + 3, "tools/call", { name:, arguments: })
+            expect(response.fetch("structuredContent")).to eq(result)
+            request_line, headers, payload = request.value
+            expect(request_line).to eq("#{method} #{path} HTTP/1.1\r\n")
+            expect(headers).to include("Authorization: Bearer #{key}\r\n")
+            expect(payload && JSON.parse(payload, symbolize_names: true)).to eq(expected_body)
+          end
+        end
+      end
+    end
+
+    it "HTTPエラーに含まれる内部情報を返さず、送信や予約を再試行しない" do
+      with_api_response({ "token" => key }, status: "503 Service Unavailable") do
+        with_mcp("SUKESAN_MCP_CONVERSATIONS" => "1") do |stdin, stdout|
+          operation = { action: "begin_send", operation_id: "send-first", expected_version: 2 }
+          response = rpc(stdin, stdout, 2, "tools/call", {
+                           name: "advance_scheduling_conversation", arguments: { id: conversation_id, operation: }
+                         })
+          expect(response.fetch("isError")).to be(true)
+          expect(response.dig("content", 0, "text")).to include("連絡の再送や新規予約を止め")
+          expect(response.to_json).not_to include(key)
+        end
+      end
+      expect(@api.wait_readable(0)).to be_nil
+    end
+
+    def conversation_calls
+      start = initial.merge(operation_id: "start-first")
+      lookup = { id: conversation_id }
+      existing = "#{conversation_path}/#{conversation_id}"
+      target = contact.merge(thread_id: "thread", in_reply_to: "proposal")
+      operation = { action: "stop", operation_id: "stop-first", expected_version: 1 }
+      closed = snapshot.merge("status" => "closed", "close_reason" => "stopped", "version" => 2, "applied" => true)
+      [
+        ["start_scheduling_conversation", start, "POST", conversation_path, start, snapshot],
+        ["get_scheduling_conversation", lookup, "GET", existing, nil, snapshot],
+        ["get_scheduling_conversation", target, "POST", "#{conversation_path}/resolve", target, awaiting_reply],
+        ["advance_scheduling_conversation", lookup.merge(operation:), "POST",
+         "#{existing}/actions", operation, closed]
+      ]
+    end
+  end
+
   it "希望時間帯を指定した空き検索は JSON の POST で送る" do
     restricted = query.merge(windows: [{ starts_at:, ends_at: }])
     with_api_response(result) do |request|
@@ -539,6 +606,7 @@ RSpec.describe "SUKESAN MCP stdio" do
       "SUKESAN_MCP_API_SCHEME" => "http",
       "SUKESAN_MCP_API_PORT" => @api.addr[1].to_s,
       "SUKESAN_MCP_READ_TIMEOUT" => nil,
+      "SUKESAN_MCP_CONVERSATIONS" => nil,
       "http_proxy" => proxy,
       "https_proxy" => proxy,
       "no_proxy" => "",

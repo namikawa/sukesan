@@ -40,6 +40,8 @@ SUKESAN（スケジュール管理ツール）は、Google カレンダーと連
 
 同じマシンの MCP クライアントから、日程調整専用キーで空き候補と予約結果を照会できます。「火曜の午後か木曜の午前」のように複数の希望時間帯を指定して候補を絞れます。管理画面で自動確定を許可すると、秘書が依頼者の選んだ候補または任された時間帯から1件を確定します。参加者の追加・招待は別に委任できます。[ローカル MCP のセットアップ](docs/mcp-setup.md)
 
+連携クライアントは、会話用 API または MCP を使って、提示した候補を送信順に記録し、後日の返信を元の案件に結び付けて予約できます。依頼時の指定期間外を予約する場合は、所有者が管理画面でその1枠を承認します。[会話用 API と MCP](docs/scheduling-conversations.md)
+
 ## セットアップ
 
 ```bash
@@ -51,7 +53,7 @@ cp .env.example .env   # 各項目の説明は .env.example 内のコメント�
 - Google OAuth（必須）: Google Cloud Console で Calendar API を有効化し、OAuth クライアント ID（ウェブ）を作成。リダイレクト URI に `http://localhost:3000/auth/google/callback` を登録。スコープは `calendar.events` と `userinfo.email`。
 - Microsoft（Outlook 同期を使う場合のみ）: Azure でアプリ登録し、リダイレクト URI `http://localhost:3000/auth/microsoft/callback` を登録。委任アクセス許可 `Calendars.Read` と `offline_access` を付与。
 - 管理者パスワードは `bin/admin_password_digest` で bcrypt ダイジェストを生成し、`ADMIN_PASSWORD_DIGEST` に設定する（値は必ずシングルクォートで囲む）。ログインが通らないときは `bin/check_admin_password` で入力とダイジェストのどちらが食い違っているかを診断できる（平文は表示しない）。
-- `TOKEN_ENCRYPTION_KEY` は保存トークン・チケットの暗号鍵。変更・紛失すると既存の保存データは復号できない。
+- `TOKEN_ENCRYPTION_KEY` は保存トークン・チケット・日程調整の会話記録の暗号鍵。既存データの復号には保存時と同じ鍵が必要です。
 
 ## 起動・運用
 
@@ -72,6 +74,8 @@ bin/server install|uninstall           # macOS: ログイン時の自動起動�
 
 - `file`（既定）: `data/` 配下のローカルファイル（0600・Atomic 書き込み）。単一ホスト前提で、開発・VM 運用向け。チケットは約 6 週で削除（発行のたびに古い週を消す）。保存先は `TICKETS_DIR` で変更できる（既定 `data/tickets`）。
 - `firestore`: Cloud Run など向け。チケットの状態遷移はトランザクションで処理し、物理削除は `purge_at` の TTL ポリシーに委ねる（設定しないと期限切れのチケットが残る）。単一インスタンス運用（`max-instances=1`）が前提。プロジェクト ID は `FIRESTORE_PROJECT_ID` → `GOOGLE_CLOUD_PROJECT` → `GCLOUD_PROJECT` の順に解決する。
+
+日程調整の会話記録はチケットと別に保存し、案件の終了後も残ります。[会話記録の保存先](docs/scheduling-conversations.md#会話記録の保存先)
 
 ## Cloud Run デプロイ
 
