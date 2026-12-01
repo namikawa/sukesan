@@ -66,20 +66,10 @@ module SlackSchedulingMessages # rubocop:disable Metrics/ModuleLength
 
   def summarize_message_observations(scan, observations)
     if scan.fetch("query")["kind"] == "reply"
-      scan = remember_restored_replies(scan, observations)
       return summarize_reply_observations(scan, observations.reject { |entry| entry["prior"] })
     end
 
     scan.merge("matches" => merge_message_matches(scan.fetch("matches"), observations))
-  end
-
-  def remember_restored_replies(scan, observations)
-    restored = observations.select { |message| message["restored"] }
-    return scan if restored.empty?
-
-    # 送信後に変化した版は、処理を保存するまで新着として再取得できるようにする。
-    baseline = restored.to_h { |message| [message.fetch("source_ts"), (message["revision"] if message["prior"])] }
-    scan.merge("restored_reply_versions" => scan.fetch("restored_reply_versions", {}).merge(baseline))
   end
 
   def summarize_reply_observations(scan, new_replies)
@@ -173,8 +163,7 @@ module SlackSchedulingMessages # rubocop:disable Metrics/ModuleLength
   end
 
   def reply_references(scan, candidate)
-    sources = reply_observations.keys | scan.fetch("restored_reply_versions", {}).keys
-    references = sources.to_h { |source_ts| [source_ts, nil] }
+    references = reply_observations.keys.to_h { |source_ts| [source_ts, nil] }
     excluded = [candidate.fetch("source_ts"), agreement_ts, *scan.fetch("fresh_sources")]
     references.merge(early_reply_references(scan)).except(*excluded)
   end

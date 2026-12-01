@@ -19,7 +19,7 @@ class SlackSchedulingMcp
   STATUSES = %w[active needs_attention completed closed].freeze
   NOTICES = %w[booking_conflict booking_not_delegated booking_reply_unverified booking_unavailable booking_unconfirmed
                conversation_conflict conversation_mismatch delivery_conflict delivery_unconfirmed invalid_dm
-               no_available_slot owner_approval_period_unavailable owner_approval_required period_partially_searched
+               no_available_slot owner_approval_required period_partially_searched
                reply_edit_unverified request_unverifiable scheduling_api_rejected slack_access_denied
                slack_account_changed slack_history_cursor_expired slack_history_incomplete
                untracked_offer untracked_state untracked_thread].freeze

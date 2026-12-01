@@ -237,26 +237,11 @@ class SchedulingConversation # rubocop:disable Metrics/ClassLength
   end
 
   def reply_attributes(current, reply, reconfirming: false)
-    windows = current["search_windows"] || current.dig("reply", "windows")
-    windows = previous_search_windows(current) if reconfirming && current.dig("reply", "windows")
+    windows = current["search_windows"]
+    windows = current["previous_search_windows"] if reconfirming && current.dig("reply", "windows")
     window_agreement = reply.key?("windows") && !reply.key?("reply_kind")
     { "reply" => reply, "approval" => nil, "approved_slot" => nil, "search_windows" => reply["windows"] || windows,
       "previous_search_windows" => (windows if window_agreement) }
-  end
-
-  def previous_search_windows(record)
-    return record["previous_search_windows"] if record.key?("previous_search_windows")
-
-    windows = record["search_windows"]
-    return unless windows
-
-    # 旧記録では、同意と同じ時間帯に由来する検索条件を引き継がない。
-    agreement = record.dig("reply", "windows")
-    return if SchedulingTimeWindows.parse(windows).uniq.sort == SchedulingTimeWindows.parse(agreement).uniq.sort
-
-    windows
-  rescue ArgumentError
-    nil
   end
 
   def last_sent_offer(record)

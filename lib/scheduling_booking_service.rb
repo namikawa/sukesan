@@ -91,11 +91,11 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
     outcome("unknown")
   end
 
-  def lookup(request_id:, intent: nil, include_expired_query: false, check_calendar: false, &)
+  def lookup(request_id:, intent: nil, include_expired_query: false, check_calendar: false)
     ticket = find_request(request_id, include_expired: include_expired_query)
     raise NotFound if ticket["status"] != QUERY && expired?(ticket, now)
 
-    return outcome("conflict", "reason" => "content_mismatch") unless lookup_intent_matches?(ticket, intent, &)
+    return outcome("conflict", "reason" => "content_mismatch") unless lookup_intent_matches?(ticket, intent)
 
     result_for(ticket, check_calendar:)
   rescue StorageUnavailable
@@ -130,11 +130,7 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
   end
 
   def lookup_intent_matches?(ticket, intent)
-    return true if ticket["status"] == QUERY
-    return false if intent && !same_intent?(ticket, intent)
-    return true unless block_given?
-
-    yield ticket["scheduling_intent"]
+    ticket["status"] == QUERY || !intent || same_intent?(ticket, intent)
   end
 
   def now = @now || Time.now

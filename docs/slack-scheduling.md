@@ -84,7 +84,6 @@ bin/sukesan-slack start --operation-id design-meeting-1 --peer U0123456789 \
 - `booking_not_delegated` は、自動確定またはその所要時間が委任設定で許可されていない状態です。予約を任せる場合は設定を更新し、同じ案件を再開します。`request_unverifiable` の場合は元の依頼の試行有無を確認できないため、所有者が元のカレンダーで登録状況を確認してください。
 - `booking_reply_unverified` は、判断に使う元の返信をスレッドで確認できない状態です。相手の返信とカレンダーの登録状況を確認してください。
 - `slack_history_incomplete` は、スレッドの履歴を最後まで照合できなかった状態です。Slack の回数制限が続いている場合は、解除後に同じ案件を再開してください。`slack_history_cursor_expired` の場合は、案件を再開すると履歴を取り直します。
-- 受付時の期間がワーカーに日付だけで残っており、SUKESAN の会話に記録されていない旧形式の案件は、予約を試みる前に `owner_approval_period_unavailable` で保留します。元のカレンダーで予定の登録状況を確認し、相手に直接連絡してください。未試行の予約が `booking_pending` に残っている場合、[会話の停止操作](scheduling-conversations.md#再送と期限)の対象外です。元の案件は保留のままにし、引き続き手配する場合は期間を指定した新しい案件を開始してください。
 - 通信や設定の問題を解消して `needs_attention` の案件を再開するには、`bin/sukesan-slack resume 案件ID` を使います。送信結果や予約結果が不明な場合も、同じ案件の記録で照合します。
 
 所有者がこのマシンでワーカーの保存先を管理します。会話と予約の状態は SUKESAN 本体が保存し、ワーカーの保存先には Slack の DM・スレッド・処理済み返信などの識別子が入ります。再起動や更新では、両方の保存先と暗号鍵を引き継ぎます。案件の継続には受付時と同じ有効な専用キーと Bot を使います。[会話記録の保存先](scheduling-conversations.md#会話記録の保存先)
