@@ -6,7 +6,7 @@ require "net/http"
 require "uri"
 require "zlib"
 
-class SchedulingAvailabilityClient
+class SchedulingAvailabilityClient # rubocop:disable Metrics/ClassLength
   class ConfigurationError < StandardError; end
   class RequestError < StandardError; end
   class RedirectError < RequestError; end
@@ -23,6 +23,7 @@ class SchedulingAvailabilityClient
                     Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError, Zlib::Error].freeze
   HTTP_ERRORS = {
     "401" => "日程調整専用キーを認証できませんでした。キーファイルと管理画面での発行状態を確認してください。",
+    "403" => "日程調整の空き検索 API を利用できません。SUKESAN の版とローカル接続の設定を確認してください。",
     "404" => "日程調整の空き検索 API を利用できません。SUKESAN の版と日程調整専用キーの発行を確認してください。",
     "429" => "空き検索の回数制限に達しました。1 分ほど待ってから再試行してください。",
     "502" => "Google カレンダーから予定を取得できませんでした。時間をおいて再試行してください。",
@@ -40,10 +41,14 @@ class SchedulingAvailabilityClient
     @key = read_key(env["SUKESAN_MCP_KEY_FILE"])
   end
 
-  def search(start_date:, end_date:, duration_minutes:)
+  def search(start_date:, end_date:, duration_minutes:, windows: nil)
     validate_query(start_date, end_date, duration_minutes)
-    query = URI.encode_www_form(start_date:, end_date:, duration_minutes:)
-    request = Net::HTTP::Get.new("#{API_PATH}/availability?#{query}", request_headers)
+    period = { start_date:, end_date:, duration_minutes: }
+    request = if windows
+                json_post("#{API_PATH}/availability", period.merge(windows:))
+              else
+                Net::HTTP::Get.new("#{API_PATH}/availability?#{URI.encode_www_form(period)}", request_headers)
+              end
     send_request(request) { |response| handle_search_response(response) }
   end
 
@@ -55,14 +60,19 @@ class SchedulingAvailabilityClient
   end
 
   def book(arguments)
-    request = Net::HTTP::Post.new("#{API_PATH}/bookings", request_headers.merge("Content-Type" => "application/json"))
-    request.body = JSON.generate(arguments)
+    request = json_post("#{API_PATH}/bookings", arguments)
     send_request(request) { |response| handle_booking_response(response, %w[200 201]) }
   end
 
   private
 
   def request_headers = { "Accept" => "application/json", "Authorization" => "Bearer #{@key}" }
+
+  def json_post(path, arguments)
+    request = Net::HTTP::Post.new(path, request_headers.merge("Content-Type" => "application/json"))
+    request.body = JSON.generate(arguments)
+    request
+  end
 
   def send_request(request)
     http.request(request) do |response|
@@ -191,4 +201,4 @@ class SchedulingAvailabilityClient
 
     object.slice(*keys)
   end
-end
+end # rubocop:enable Metrics/ClassLength

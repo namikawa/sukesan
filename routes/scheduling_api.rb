@@ -5,10 +5,28 @@ require_relative "../helpers/scheduling_booking_params"
 
 helpers SchedulingBookingParams
 helpers do
-  def scheduling_date_param!(name)
-    return api_date_param!(name) if /\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z/.match?(params[name].to_s)
+  def scheduling_date_param!(name, value)
+    return Date.iso8601(value) if value.is_a?(String) && /\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z/.match?(value)
 
+    raise ArgumentError
+  rescue ArgumentError
     api_error!(400, "invalid_params", "#{name} は YYYY-MM-DD 形式で指定してください。")
+  end
+
+  def scheduling_search_windows!(body)
+    unless (body.keys - %w[start_date end_date duration_minutes windows]).empty?
+      api_error!(400, "invalid_params", "検索に指定できる項目は start_date、end_date、duration_minutes、windows です。")
+    end
+
+    duration = body["duration_minutes"]
+    step = AvailabilitySearch::DURATION_STEP_MINUTES
+    unless duration.is_a?(Integer) && duration.positive? && (duration % step).zero?
+      api_error!(400, "invalid_params", "duration_minutes は #{step} 分単位の正の整数で指定してください。")
+    end
+
+    SchedulingTimeWindows.parse(body["windows"])
+  rescue ArgumentError
+    api_error!(400, "invalid_params", "windows は終了が開始より後の時差付き日時の組を1〜100件指定してください。")
   end
 
   # キーや所有者の設定の変更が先に完了した場合は、ロック待ちのリクエストにも適用する。
@@ -48,40 +66,43 @@ helpers do
     nil
   end
 
-  def scheduling_search(settings, calendar, pending_events, **period)
+  def scheduling_search(settings, calendar, pending_events, windows:, **period)
     begin
-      search = SchedulingAvailabilitySearch.new(settings: settings, calendar_client: calendar,
-                                                pending_events: pending_events)
-      [search.search(**period), true]
+      search = SchedulingAvailabilitySearch.new(settings:, calendar_client: calendar, pending_events:)
+      [scheduling_candidates(search, period, windows), true]
     rescue PendingSchedulingSlots::Unavailable
       # 未確認枠を除けない場合は、Google で確認できた候補だけを照会専用で返す。
-      search = SchedulingAvailabilitySearch.new(settings: settings, calendar_client: calendar)
-      [search.search(**period), false]
+      search = SchedulingAvailabilitySearch.new(settings:, calendar_client: calendar)
+      [scheduling_candidates(search, period, windows), false]
     end
   rescue StandardError => e
     warn "[api] 日程調整候補の取得失敗: #{e.class}"
     api_error!(502, "upstream_error", "日程調整候補の取得に失敗しました。")
   end
 
-  def audit_scheduling_booking(booking_id, result_status = "confirmed")
-    target = "#{booking_id} via=api:#{@api_label} status=#{result_status}"
-    AuditLog.record(:scheduling_booking, ip: remote_addr, target: target)
+  def scheduling_candidates(search, period, allowed_windows)
+    return search.search(**period) unless allowed_windows
+
+    search.search_allowed(**period, allowed_windows:)
   end
-end
 
-get "/api/v1/scheduling/availability" do
-  start_date = scheduling_date_param!(:start_date)
-  end_date = scheduling_date_param!(:end_date)
-  duration = api_duration_param!(:duration_minutes)
-  api_error!(400, "invalid_params", "end_date は start_date 以降の日付で指定してください。") if end_date < start_date
+  def respond_with_scheduling_availability(start_date, end_date, duration, windows: nil)
+    api_error!(400, "invalid_params", "end_date は start_date 以降の日付で指定してください。") if end_date < start_date
 
-  with_scheduling_request do |service, current, calendar_provider|
-    calendar = calendar_provider.call
-    api_error!(503, "provider_not_connected", "Google カレンダーとの連携を確認してください。") unless calendar
-    period_params = { start_date: start_date, end_date: end_date, duration_minutes: duration }
-    result, booking_available = scheduling_search(current, calendar, service.method(:pending_events), **period_params)
-    id = service.issue(**period_params, slots: result.slots, booking_available: booking_available)
-    reason = scheduling_query_reason(id, current, duration)
+    with_scheduling_request do |service, current, calendar_provider|
+      calendar = calendar_provider.call
+      api_error!(503, "provider_not_connected", "Google カレンダーとの連携を確認してください。") unless calendar
+      period_params = { start_date:, end_date:, duration_minutes: duration }
+      result, booking_available = scheduling_search(
+        current, calendar, service.method(:pending_events), windows:, **period_params
+      )
+      id = service.issue(**period_params, slots: result.slots, booking_available:, windows:)
+      reason = scheduling_query_reason(id, current, duration)
+      scheduling_availability_json(result, id, reason, duration)
+    end
+  end
+
+  def scheduling_availability_json(result, id, reason, duration)
     period = if result.unsearched_start_date
                { "start_date" => result.unsearched_start_date.iso8601,
                  "end_date" => result.unsearched_end_date.iso8601 }
@@ -92,6 +113,27 @@ get "/api/v1/scheduling/availability" do
     api_json("request_id" => id, "query_only" => !reason.nil?, "reason" => reason, "duration_minutes" => duration,
              "slots" => slots, "unsearched_period" => period)
   end
+
+  def audit_scheduling_booking(booking_id, result_status = "confirmed")
+    target = "#{booking_id} via=api:#{@api_label} status=#{result_status}"
+    AuditLog.record(:scheduling_booking, ip: remote_addr, target: target)
+  end
+end
+
+get "/api/v1/scheduling/availability" do
+  api_error!(400, "invalid_params", "windows は POST の JSON ボディで指定してください。") if params.key?("windows")
+  start_date = scheduling_date_param!(:start_date, params[:start_date])
+  end_date = scheduling_date_param!(:end_date, params[:end_date])
+  duration = api_duration_param!(:duration_minutes)
+  respond_with_scheduling_availability(start_date, end_date, duration)
+end
+
+post "/api/v1/scheduling/availability" do
+  body = api_json_body!
+  windows = scheduling_search_windows!(body)
+  start_date = scheduling_date_param!("start_date", body["start_date"])
+  end_date = scheduling_date_param!("end_date", body["end_date"])
+  respond_with_scheduling_availability(start_date, end_date, body["duration_minutes"], windows:)
 end
 
 get "/api/v1/scheduling/requests/:id" do

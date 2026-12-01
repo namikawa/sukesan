@@ -4,7 +4,7 @@ require_relative "scheduling_mcp_schemas"
 
 class SchedulingMcp
   INPUT_ERROR = "日程調整の引数を確認してください。"
-  WINDOW_ERROR = "依頼者が許可した日時を、時差付きの有効な日時で指定してください。時間帯の終了は開始より後です。"
+  WINDOW_ERROR = "日時を時差付きの有効な値で指定してください。時間帯の終了は開始より後です。"
   UNCONFIRMED = "SUKESAN API で予約結果を確認できませんでした。" \
                 "自動登録を止め、同じ依頼 ID で search_availability を使って結果を照会してください。"
   UNKNOWN = "予約結果は不明です。自動登録は止めてください。"
@@ -44,6 +44,7 @@ class SchedulingMcp
       description: <<~DESCRIPTION.strip,
         希望期間の空き候補、または元の依頼 ID の予約結果を照会します。照会による予定の作成や招待はありません。
         候補検索は開始日・終了日・所要時間を指定し、両端の日付を含みます。所要時間が未定なら依頼者に確認してください。
+        希望時間帯がある場合は windows で絞り、希望が変わったときは新しい条件で候補を検索します。
         未検索期間は空きなしと区別してください。空きを聞かれたときは候補を返して待ちます。
         予約結果は依頼 ID だけで照会します。先に確定を試みた依頼は元の依頼 ID の結果を確認してください。
       DESCRIPTION
@@ -78,6 +79,7 @@ class SchedulingMcp
       request_id = arguments.fetch(:request_id)
       booking_response(request_id) { @client.lookup(request_id:) }
     else
+      validate_requested_times(arguments)
       result = @client.search(**arguments)
       SCHEMAS::SEARCH_OUTPUT.validate_result(result)
       result_response(result)
@@ -94,7 +96,7 @@ class SchedulingMcp
     SCHEMAS::BOOKING_INPUT.validate_arguments(arguments)
     arguments = { send_invites: false }.merge(arguments)
     validate_booking_details(arguments)
-    validate_booking_times(arguments)
+    validate_requested_times(arguments)
     unknown = "#{UNKNOWN} 同じ依頼 ID の結果を照会してください。"
     booking_response(arguments.fetch(:request_id), schema: SCHEMAS::RESULT_OUTPUT, unknown:) { @client.book(arguments) }
   rescue MCP::Tool::InputSchema::ValidationError
@@ -117,11 +119,9 @@ class SchedulingMcp
     raise CLIENT::RequestError, "招待メールを送るには参加者を指定してください。"
   end
 
-  def validate_booking_times(arguments)
-    arguments.fetch(:selected_starts, []).each { |value| SCHEMAS.parse_timestamp(value) }
-    arguments.fetch(:windows, []).each do |window|
-      SCHEMAS.validate_interval(window.fetch(:starts_at), window.fetch(:ends_at))
-    end
+  def validate_requested_times(arguments)
+    arguments.fetch(:selected_starts, []).each { |value| SchedulingTimeWindows.parse_timestamp(value) }
+    arguments.fetch(:windows, []).each { |range| SCHEMAS.validate_interval(*range.fetch_values(:starts_at, :ends_at)) }
   rescue ArgumentError
     raise CLIENT::RequestError, WINDOW_ERROR, cause: nil
   end

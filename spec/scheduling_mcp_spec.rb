@@ -79,6 +79,53 @@ RSpec.describe "SUKESAN MCP stdio" do
     end
   end
 
+  it "希望時間帯を指定した空き検索は JSON の POST で送る" do
+    restricted = query.merge(windows: [{ starts_at:, ends_at: }])
+    with_api_response(result) do |request|
+      with_mcp do |stdin, stdout|
+        response = call_search(stdin, stdout, restricted)
+        expect(response.fetch("structuredContent")).to eq(result)
+      end
+
+      request_line, headers, payload = request.value
+      expect(request_line).to eq("POST /api/v1/scheduling/availability HTTP/1.1\r\n")
+      expect(headers).to include("Authorization: Bearer #{key}\r\n", "Content-Type: application/json\r\n")
+      expect(JSON.parse(payload, symbolize_names: true)).to eq(restricted)
+    end
+  end
+
+  it "希望時間帯を受け付けないサーバで、時間帯を省いた検索に切り替えない" do
+    restricted = query.merge(windows: [{ starts_at:, ends_at: }])
+    with_mcp do |stdin, stdout|
+      ["403 Forbidden", "404 Not Found"].each do |status|
+        with_api_response({}, status:) do |request|
+          response = call_search(stdin, stdout, restricted)
+          expect(response.fetch("isError")).to be(true)
+          expect(response.dig("content", 0, "text")).to include("SUKESAN の版")
+          expect(request.value.first).to start_with("POST ")
+          expect(@api.wait_readable(0)).to be_nil
+        end
+      end
+    end
+  end
+
+  it "不正な時間帯や結果照会に加えた時間帯を API に送らない" do
+    windows = [{ starts_at:, ends_at: }]
+    arguments = [
+      { request_id:, windows: }, query.merge(request_id:, windows:), { windows: },
+      query.merge(windows: []), query.merge(windows: nil), query.merge(windows: windows * 101),
+      query.merge(windows: [{ starts_at: ends_at, ends_at: starts_at }]),
+      query.merge(windows: [{ starts_at: "2026-12-01T00:00:00Z", ends_at: starts_at }]),
+      query.merge(windows: [{ starts_at: "2026-02-30T09:00:00+09:00", ends_at: }])
+    ]
+    with_mcp do |stdin, stdout|
+      arguments.each do |invalid|
+        expect(call_search(stdin, stdout, invalid).fetch("isError")).to be(true)
+      end
+      expect(@api.wait_readable(0)).to be_nil
+    end
+  end
+
   it "依頼 ID だけで、同じ専用キーを使って予約の記録を照会する" do
     no_record = { "request_id" => request_id, "status" => "no_record" }
     with_api_response(no_record) do |request|
