@@ -1,0 +1,93 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+ENV["BUNDLE_GEMFILE"] = File.expand_path("../Gemfile", __dir__)
+require "bundler/setup"
+require "json"
+require "optparse"
+require_relative "../lib/slack_scheduling_worker"
+
+class SlackSchedulingCommand
+  START_OPTIONS = %i[operation_id peer requester_name title duration_minutes start_date end_date].freeze
+  USAGE = <<~TEXT
+    使い方
+      bin/sukesan-slack start --operation-id ID --peer USER --requester-name NAME --title TITLE
+                             --duration-minutes MINUTES --start-date YYYY-MM-DD --end-date YYYY-MM-DD
+      bin/sukesan-slack once
+      bin/sukesan-slack run
+      bin/sukesan-slack status [ID]
+      bin/sukesan-slack resume ID
+  TEXT
+
+  def call(args)
+    return puts(USAGE) if args.include?("--help") || args == ["-h"]
+
+    dispatch(args.shift, args)
+  rescue SlackSchedulingWorker::Error, SchedulingAvailabilityClient::ConfigurationError,
+         SlackSchedulingClient::ConfigurationError, SlackSchedulingClient::AccessDenied => e
+    abort e.message
+  rescue SlackSchedulingClient::RateLimited => e
+    abort "Slack API の回数制限に達しました。#{e.retry_after || SlackSchedulingWorker::POLL_SECONDS}秒待ってください。"
+  rescue OptionParser::ParseError
+    abort USAGE
+  rescue Interrupt
+    nil
+  end
+
+  private
+
+  def dispatch(command, args)
+    case command
+    when "start" then start(args)
+    when "once", "run" then poll(command, args)
+    when "status", "resume" then inspect_case(command, args)
+    else abort USAGE
+    end
+  end
+
+  def start(args)
+    options = start_options(args)
+    duration = options.fetch(:duration_minutes)
+    abort "所要時間は分単位の整数で指定してください。" unless /\A[0-9]{1,4}\z/.match?(duration)
+
+    state = worker.start(**options, duration_minutes: duration.to_i)
+    puts JSON.generate(state.slice("id", "status", "notice"))
+  end
+
+  def start_options(args)
+    options = {}
+    parser = OptionParser.new do |config|
+      START_OPTIONS.each do |key|
+        config.on("--#{key.to_s.tr('_', '-')} VALUE") { |value| options[key] = value }
+      end
+    end
+    parser.parse!(args)
+    abort USAGE unless args.empty? && (START_OPTIONS - options.keys).empty?
+
+    options
+  end
+
+  def poll(command, args)
+    abort USAGE unless args.empty?
+
+    return puts(JSON.generate(worker.once)) if command == "once"
+
+    worker.run do |result|
+      result.fetch("cases").each do |entry|
+        warn JSON.generate(entry) if entry.key?("error") || entry["status"] == "needs_attention"
+      end
+    end
+  end
+
+  def inspect_case(command, args)
+    abort USAGE if args.length > 1 || (command == "resume" && args.empty?)
+
+    id = args.first
+    result = command == "status" ? worker.status(id:) : worker.resume(id:)
+    puts JSON.generate(result)
+  end
+
+  def worker = SlackSchedulingWorker.from_env
+end
+
+SlackSchedulingCommand.new.call(ARGV)

@@ -27,6 +27,7 @@ class SchedulingAvailabilityClient # rubocop:disable Metrics/ClassLength
   API_PATH = "/api/v1/scheduling"
   DATE_PATTERN = "[0-9]{4}-[0-9]{2}-[0-9]{2}"
   REQUEST_ID_PATTERN = "availability_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+  STORED_REQUEST_ID_PATTERN = "availability_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}"
   CONVERSATION_ID_PATTERN = "conversation_[0-9a-f]{64}"
   KEY_PATTERN = /\A[0-9a-f]{64}(?:\r?\n)?\z/
   INVALID_RESPONSE = "SUKESAN API の空き検索結果を読み取れませんでした。"
