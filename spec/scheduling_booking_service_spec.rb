@@ -106,6 +106,20 @@ RSpec.describe SchedulingBookingService do
     expect { booking(expired) }.to raise_error(described_class::NotFound)
   end
 
+  it "会話からの予約照会は別の会話の紐付け依頼を確定結果として扱わない" do
+    agreement = intent.merge("conversation_id" => "original-conversation")
+    leave_pending(agreement: agreement)
+    linked_id = issue_request
+    expect(booking(request: linked_id, agreement: agreement)).to include("status" => "unknown")
+    expect(record(linked_id)).to include("status" => "scheduling_linked")
+    allow(calendar).to receive(:get_event).and_return(google_event)
+
+    other_agreement = agreement.merge("conversation_id" => "another-conversation")
+    expect(service.lookup(request_id: linked_id, intent: other_agreement))
+      .to eq("status" => "conflict", "reason" => "content_mismatch")
+    expect(service.lookup(request_id: linked_id, intent: agreement)).to include("status" => "confirmed")
+  end
+
   it "固定鍵なしの候補検索IDは、固定鍵の有無にかかわらずストアを参照せず404にする" do
     expect(TicketStore).not_to receive(:backend)
     stub_const("SCHEDULING_BOOKING_ENABLED", false)

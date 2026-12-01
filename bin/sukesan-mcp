@@ -13,5 +13,10 @@ end
 
 # 各ツールで検証し、引数を含み得る SDK のエラー文は返さない。
 configuration = MCP::Configuration.new(validate_tool_call_arguments: false)
-server = MCP::Server.new(name: "sukesan", tools: SchedulingMcp.new(client).tools, configuration:)
+tools = SchedulingMcp.new(client).tools
+if ENV["SUKESAN_MCP_CONVERSATIONS"] == "1"
+  require_relative "../lib/scheduling_conversation_mcp"
+  tools.concat(SchedulingConversationMcp.new(client).tools)
+end
+server = MCP::Server.new(name: "sukesan", tools:, configuration:)
 MCP::Server::Transports::StdioTransport.new(server).open

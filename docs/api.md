@@ -11,7 +11,7 @@
 - 仮押さえ（複数候補を `[仮ブロック]` として確保し、あとで 1 件に決定する）
 - ワンタイム URL（チケット）の発行と無効化（依頼者に枠を選んでもらう場合）
 - チケットの参照（発行済み URL・予約・仮押さえの状態確認）
-- 日程調整専用キーによる秘書の空き検索・予約・結果照会（所有者が委任した条件に従う）
+- 日程調整専用キーによる秘書の空き検索・予約・結果照会と、相手との調整案件の記録・再開
 
 予約・仮押さえ・ワンタイム URL はすべて内部的に同じ「チケット」で表現されます。API 経由で登録した予約も管理画面 `/tickets` に並び、無効化・取消で巻き戻せます。
 
@@ -54,7 +54,7 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 |---|---|
 | `read` | 参照系（GET）のみ |
 | `write` | 参照系に加えて書き込み系（POST）も可能。`read` を包含する |
-| 日程調整専用 | `/api/v1/scheduling/` の空き検索・結果照会・予約 |
+| 日程調整専用 | `/api/v1/scheduling/` の空き検索・結果照会・予約と、発行したキーに紐付く会話の操作 |
 
 通常の API で POST するには `write` キーが必要です。スコープ導入前に発行されたキーは `read` として扱います。日程調整専用キーで使える操作はエンドポイント表に記載しています。権限不足の場合は 403 `insufficient_scope` を返し、監査ログに `api_scope_denied` を記録します。
 
@@ -134,9 +134,9 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 | 参照・書き込みキーのリクエスト | 60 回 / 60 秒 | API キーのシステム名（ラベル）ごと |
 | 日程調整専用キーのリクエスト | 60 回 / 60 秒 | 発行した専用キーごと |
 | 参照・書き込みキーの POST | 追加で 10 回 / 60 秒 | API キーのシステム名ごと |
-| 日程調整専用キーの予約 POST | 追加で 10 回 / 60 秒 | 発行した専用キーごと |
+| 日程調整専用キーの予約・会話の開始・会話の進行操作 | 追加で 10 回 / 60 秒 | 発行した専用キーごと |
 
-- 数え方は 60 秒のスライディングウィンドウです。GET と希望時間帯の POST 検索は、参照・書き込み共通の枠だけを消費します。
+- 数え方は 60 秒のスライディングウィンドウです。GET、希望時間帯の POST 検索、返信から会話を特定する POST は、参照・書き込み共通の枠だけを消費します。
 - IP ではなくキー単位で数えるため、キーを分けると枠も分かれます。
 - 超過は 429 `rate_limited`。`Retry-After` は付かないため、60 秒待って再試行してください。
 - カウンタはプロセス内メモリに保持します（再起動でリセット）。
@@ -262,6 +262,10 @@ active/held + 時間経過 → expired
 | POST | [`/api/v1/scheduling/availability`](#post-apiv1schedulingavailability) | 日程調整専用 | 希望時間帯に絞って空き候補を検索 |
 | GET | [`/api/v1/scheduling/requests/:id`](#get-apiv1schedulingrequestsid) | 日程調整専用 | 元の依頼 ID で予約結果を照会 |
 | POST | [`/api/v1/scheduling/bookings`](#post-apiv1schedulingbookings) | 日程調整専用 | 依頼者が許可した日時の中から 1 枠を予約 |
+| POST | [`/api/v1/scheduling/conversations`](scheduling-conversations.md) | 日程調整専用 | 所有者が任せた相手との調整を開始 |
+| GET | [`/api/v1/scheduling/conversations/:id`](scheduling-conversations.md) | 日程調整専用 | 会話の状況と提示した候補を照会 |
+| POST | [`/api/v1/scheduling/conversations/resolve`](scheduling-conversations.md) | 日程調整専用 | 窓口から届いた返信の情報で会話を特定 |
+| POST | [`/api/v1/scheduling/conversations/:id/actions`](scheduling-conversations.md) | 日程調整専用 | 提示・送信・返信に基づく予約・結果照会を進める |
 | GET | [`/api/v1/tickets`](#get-apiv1tickets) | read | チケット一覧（`status` / `page` / `per` で絞り込み） |
 | GET | [`/api/v1/tickets/:id`](#get-apiv1ticketsid) | read | チケット 1 件（write かつ未使用ならワンタイム URL も返す） |
 | POST | [`/api/v1/tickets`](#post-apiv1tickets) | write | ワンタイム URL の発行（`ttl_hours`） |
@@ -935,12 +939,15 @@ Idempotency-Key: yamada-20260805-1000
 | `unauthorized` | 401 | `Authorization: Bearer` が無い・一致するキーが無い | 全エンドポイント（監査ログ `api_auth_failed`） |
 | `forbidden` | 403 | 接続元が loopback でない | 全エンドポイント |
 | `insufficient_scope` | 403 | キーにその操作を許可していない | 参照キーでの POST など（監査ログ `api_scope_denied`） |
-| `not_found` | 404 | API キーが未発行、短縮 ID・依頼 ID が不明、`slot_starts_at` が保存候補に無い、未定義のパス・メソッド | 全エンドポイント |
+| `not_found` | 404 | API キーが未発行、短縮 ID・依頼 ID が不明、会話 ID や返信元に該当する案件が無い、`slot_starts_at` が保存候補に無い、未定義のパス・メソッド | 全エンドポイント |
 | `ambiguous_id` | 409 | 同じ短縮 ID に複数のチケットが一致し、対象を特定できない | パスでチケットの短縮 ID を受け取る操作 |
 | `slot_taken` | 409 | 空き再検証で枠が使えない、または決定する候補の `[仮ブロック]` が削除・移動されている | `POST /api/v1/bookings`、`POST /api/v1/holds`、`POST /api/v1/holds/:id/confirm` |
 | `invalid_state` | 409 | チケットの状態が操作と合わない | `revoke`、`bookings/:id/cancel`、`holds/:id/*` |
 | `calendar_connection_mismatch` | 409 | 仮押さえを作成した Google 連携先を確認できない | `POST /api/v1/holds/:id/confirm` |
 | `idempotency_conflict` | 409 | 過去の予約で使った `Idempotency-Key` | `POST /api/v1/bookings` |
+| `conversation_conflict` | 409 | 会話の状態・バージョン・操作 ID または返信元が記録と一致しない | 日程調整の会話の開始・進行 |
+| `booking_not_delegated` | 409 | 現在の委任設定で自動確定または指定の所要時間が許可されていない | 会話からの予約 |
+| `invalid_offer` | 409 | 提示した候補・日時・検索時の Google 連携を確認できないなど、操作の前提を満たさない | 日程調整の会話の進行 |
 | `rate_limited` | 429 | レート制限超過（60 回/分、書き込みの POST は追加で 10 回/分） | 全エンドポイント |
 | `upstream_error` | 502 | Google API 呼び出しに失敗した、または空きの確認に必要な記録を読み取れない（詳細は応答に出さない） | events / availability / scheduling/availability / bookings / holds |
 | `provider_not_connected` | 503 | Google カレンダーが未連携、またはトークン更新に失敗している | events / availability / scheduling/availability / bookings / holds など連携を必要とする操作 |
@@ -948,6 +955,7 @@ Idempotency-Key: yamada-20260805-1000
 | `calendar_read_unavailable` | 503 | Google 連携の情報を読み取れない、または操作の直前に連携が変わった | 予約・仮押さえの作成、予約の取消 |
 | `cancellation_unconfirmed` | 503 | 取消状態を保存できたか確認できない | `POST /api/v1/bookings/:id/cancel` |
 | `calendar_operation_unconfirmed` | 503 | カレンダー操作の結果を確認できない | 予約の作成・再送・取消、仮押さえの作成・決定・候補削除・取りやめ |
+| `conversation_unavailable` | 503 | 会話の保存・読み取り、または予約状況の確認に失敗した | 日程調整の会話の開始・照会・進行 |
 
 想定外のサーバエラー（500）だけは JSON エンベロープではなくプレーンテキストを返します。
 
@@ -963,6 +971,7 @@ Idempotency-Key: yamada-20260805-1000
   - いずれの場合も残った予定は管理者が手動で削除します。`[仮ブロック]` の prefix で探せます。
 - 書き込み操作は監査ログに 1 行 JSON で記録します（`ticket_create` / `ticket_revoke` / `booking_created` / `booking_failed` / `booking_cancelled` / `hold_created` / `hold_confirmed` / `hold_deleted` / `hold_cancelled`）。対象はチケットの短縮 ID とキーのシステム名（`via=api:<システム名>`）で、依頼者名・予定名などは記録しません。
 - 日程調整専用 API は、予約試行の結果と、結果照会で初めて確定した結果を `scheduling_booking` として記録します。短縮 ID、キーのシステム名、結果の `status` が記録されます。
+- 会話の開始と実際に反映した進行操作は、監査ログの `scheduling_conversation` に会話 ID・キーのシステム名・操作名・状態を記録します。管理画面での承認は同じログに会話 ID と `action=approve` を記録します。
 - `SLACK_WEBHOOK_URL` を設定している場合、予約の登録・予約の取消・仮押さえの作成・決定・全取りやめを管理者の Slack へ通知します（文面に「API 経由: `<システム名>`」が付きます）。チケットの発行・無効化と候補の個別削除、冪等キーによるリプレイ応答は通知しません。通知はベストエフォートで、失敗しても操作自体は成功します。
 - 反映先は Google の `primary` カレンダーです。時刻はすべて `APP_TIMEZONE`（既定 `Asia/Tokyo`）で解釈します。
 - 同一枠の二重予約防止は単一インスタンス運用を前提にしたロックで実現しています。レート制限のカウンタもプロセス内メモリです。

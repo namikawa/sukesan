@@ -1,0 +1,45 @@
+<%== page_header(title: "予約日時を確認", logout: true) %>
+<%== flash_messages %>
+
+<h2 class="title is-5"><%= @conversation.fetch("title") %></h2>
+<dl class="block">
+  <dt>相手</dt>
+  <dd class="mb-3"><%= @conversation.fetch("requester_name") %>（<%= @conversation.fetch("peer") %>）</dd>
+  <% if @conversation["start_date"] %>
+    <dt>受付時に指定した日付</dt>
+    <dd class="mb-3"><%= @conversation.fetch("start_date") %> 〜 <%= @conversation.fetch("end_date") %></dd>
+  <% end %>
+  <% if @owner_period %>
+    <dt>自動確定を任せた期間（日本時間）</dt>
+    <dd>
+      <% %w[starts_at ends_at].each_with_index do |field, index| %>
+        <%= "〜" if index.positive? %>
+        <time datetime="<%= @owner_period.fetch(field) %>"><%= scheduling_approval_time(@owner_period.fetch(field)) %></time>
+      <% end %>
+    </dd>
+  <% end %>
+</dl>
+
+<% if @conversation["status"] == "owner_approval_pending" %>
+  <% slot = @conversation.fetch("approval") %>
+  <h3 class="title is-6 mb-2">相手が合意した日時</h3>
+  <p class="block">
+    <% %w[starts_at ends_at].each_with_index do |field, index| %>
+      <%= "〜" if index.positive? %>
+      <time datetime="<%= slot.fetch(field) %>"><%= scheduling_approval_time(slot.fetch(field)) %></time>
+    <% end %>
+    （日本時間）
+  </p>
+  <% if @conversation["start_date"] && !@owner_period %>
+    <p class="block">受付時の期間境界が未確認のため、予約する日時ごとに承認が必要です。</p>
+  <% end %>
+  <p class="block">承認後、秘書が相手からの追伸と空き状況を再確認し、この日時で予約します。</p>
+  <form method="post" action="<%= request.path %>">
+    <input type="hidden" name="authenticity_token" value="<%= csrf_token %>">
+    <input type="hidden" name="expected_version" value="<%= @conversation.fetch("version") %>">
+    <input type="hidden" name="reply_message_id" value="<%= @conversation.fetch("reply").fetch("message_id") %>">
+    <button type="submit" class="button is-primary">この日時を承認する</button>
+  </form>
+<% else %>
+  <p class="block">この案件で現在承認を待っている日時はありません。</p>
+<% end %>

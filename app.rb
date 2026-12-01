@@ -26,6 +26,7 @@ require_relative "lib/free_slot_finder"
 require_relative "lib/settings_store"
 require_relative "lib/token_store"
 require_relative "lib/ticket_store"
+require_relative "lib/scheduling_conversation_store"
 require_relative "lib/rate_limiter"
 require_relative "lib/availability_search"
 require_relative "lib/booking_service"
@@ -98,6 +99,7 @@ end
 token_cipher_key = Digest::SHA256.digest(token_key)
 TokenStore.configure(token_cipher_key)
 TicketStore.configure(token_cipher_key) # チケット（トークン・PII を含む）も同じ鍵で暗号化保存する
+SchedulingConversationStore.configure(token_cipher_key)
 
 # 決定的な Google イベント ID を作るための HMAC 鍵（暗号鍵から用途別に派生）。
 # token から ID を決定的に導き、再試行時の重複作成を Google 側の一意制約で防ぐ（BookingService 参照）。

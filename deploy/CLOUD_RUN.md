@@ -158,7 +158,7 @@ gcloud run deploy $SERVICE \
 
 ## 7. Firestore の TTL ポリシー
 
-firestore バックエンドは物理削除を `purge_at` の TTL に委譲する（`prune!` は no-op）。
+Firestore では期限切れチケットの物理削除に `tickets` コレクションの `purge_at` を使う。日程調整の会話記録には自動削除の期限を設けていない。[会話記録の保存先](../docs/scheduling-conversations.md#会話記録の保存先)
 
 ```bash
 gcloud firestore fields ttls update purge_at \

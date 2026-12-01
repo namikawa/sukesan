@@ -37,7 +37,8 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
   end
 
   # 呼び出し側は予約ロック内で最新のキー・設定・Google 連携を取得する。
-  def initialize(key_id:, settings:, calendar_client:, connection_id:, admin_email:, now: nil, on_confirmation: nil)
+  def initialize(key_id:, settings:, calendar_client:, connection_id:, admin_email:, now: nil, on_confirmation: nil,
+                 on_confirmed_ticket: nil)
     @key_id = key_id
     @settings = settings
     @policy = SchedulingPolicy.new(settings)
@@ -46,6 +47,7 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
     @admin_email = admin_email
     @now = now
     @on_confirmation = on_confirmation
+    @on_confirmed_ticket = on_confirmed_ticket
   end
 
   def issue(start_date:, end_date:, duration_minutes:, slots:, booking_available: true, windows: nil)
@@ -64,20 +66,38 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
 
   def pending_events(now:) = PendingSchedulingSlots.events(connection_id: @connection_id, now: now)
 
+  # 会話が提示できるのは、このキーと現在の Google 連携で検索した依頼の枠だけ。
+  def conversation_query(request_id, include_expired: false)
+    ticket = find_request(request_id, include_expired:)
+    raise StorageUnavailable unless same_connection?(ticket)
+
+    ticket
+  rescue NotFound
+    nil
+  end
+
+  def conversation_connection?(connection_id)
+    @connection_id.is_a?(String) && @connection_id == connection_id
+  end
+
   def book(request_id:, intent:, &)
     ticket = find_request(request_id)
     return start_booking(ticket, intent, &) if ticket["status"] == QUERY
 
-    original_intent = comparable_intent(ticket["scheduling_intent"])
-    return outcome("conflict", "reason" => "content_mismatch") unless original_intent == comparable_intent(intent)
+    return outcome("conflict", "reason" => "content_mismatch") unless same_intent?(ticket, intent)
 
     result_for(ticket)
   rescue StorageUnavailable
     outcome("unknown")
   end
 
-  def lookup(request_id:)
-    result_for(find_request(request_id))
+  def lookup(request_id:, intent: nil, include_expired_query: false, check_calendar: false, &)
+    ticket = find_request(request_id, include_expired: include_expired_query)
+    raise NotFound if ticket["status"] != QUERY && expired?(ticket, now)
+
+    return outcome("conflict", "reason" => "content_mismatch") unless lookup_intent_matches?(ticket, intent, &)
+
+    result_for(ticket, check_calendar:)
   rescue StorageUnavailable
     outcome("unknown")
   end
@@ -105,6 +125,18 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
     intent&.merge("attendees" => intent.fetch("attendees").map(&:downcase))
   end
 
+  def same_intent?(ticket, intent)
+    comparable_intent(ticket["scheduling_intent"]) == comparable_intent(intent)
+  end
+
+  def lookup_intent_matches?(ticket, intent)
+    return true if ticket["status"] == QUERY
+    return false if intent && !same_intent?(ticket, intent)
+    return true unless block_given?
+
+    yield ticket["scheduling_intent"]
+  end
+
   def now = @now || Time.now
 
   def calendar_client
@@ -115,11 +147,11 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
     @calendar_client = nil
   end
 
-  def find_request(request_id)
+  def find_request(request_id, **)
     raise NotFound unless SCHEDULING_BOOKING_ENABLED
     raise NotFound unless self.class.stored_request_id?(request_id)
 
-    ticket = read_ticket(self.class.internal_token(request_id))
+    ticket = read_ticket(self.class.internal_token(request_id), **)
     raise NotFound unless ticket && ticket["scheduling_key_id"] == @key_id
 
     ticket
@@ -278,7 +310,7 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
   end
 
   def same_agreement?(original, ticket, intent)
-    same_binding?(original, ticket) && comparable_intent(original["scheduling_intent"]) == comparable_intent(intent)
+    same_binding?(original, ticket) && same_intent?(original, intent)
   end
 
   def link_to_original(ticket, intent, original)
@@ -447,6 +479,7 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
     return unless confirmed
 
     @on_confirmation&.call(self.class.short_id(ticket.fetch("token")))
+    @on_confirmed_ticket&.call(confirmed)
     confirmed
   end
 
@@ -465,26 +498,38 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
     saved if saved.values_at(*identity) == ticket.values_at(*identity)
   end
 
-  def result_for(ticket)
+  def result_for(ticket, check_calendar: false)
     case ticket["status"]
     when QUERY then outcome("no_record")
     when PENDING
       confirmed = reconcile(ticket)
       confirmed ? booking_outcome("confirmed", confirmed) : outcome("unknown")
     when REJECTED then outcome("rejected", "reason" => ticket["scheduling_rejection_reason"], **period_outcome(ticket))
-    when LINKED then linked_result(ticket)
-    when "used", "cancelled" then saved_booking_outcome(ticket)
+    when LINKED then linked_result(ticket, check_calendar:)
+    when "used", "cancelled" then saved_booking_outcome(ticket, check_calendar:)
     else outcome("unknown")
     end
   end
 
-  def saved_booking_outcome(ticket)
-    return booking_outcome("confirmed", ticket) if ticket["status"] == "used"
+  def saved_booking_outcome(ticket, check_calendar:)
+    if ticket["status"] == "cancelled"
+      return booking_outcome("cancelled", ticket).merge("google_deleted" => ticket["google_deleted"] == true)
+    end
 
-    booking_outcome("cancelled", ticket).merge("google_deleted" => ticket["google_deleted"] == true)
+    check_calendar ? checked_booking_outcome(ticket) : booking_outcome("confirmed", ticket)
   end
 
-  def linked_result(ticket)
+  def checked_booking_outcome(ticket)
+    return outcome("unknown") unless same_connection?(ticket) && calendar_client
+
+    case SchedulingBookingEvent.new(@calendar_client, ticket).state
+    when :confirmed then booking_outcome("confirmed", ticket)
+    when :missing then booking_outcome("cancelled", ticket).merge("google_deleted" => true)
+    else outcome("unknown")
+    end
+  end
+
+  def linked_result(ticket, check_calendar: false)
     return outside_search_conflict if ticket["scheduling_link_outside_search"] == true
 
     original = read_ticket(ticket.fetch("scheduling_linked_token"))
@@ -492,7 +537,7 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
     return outcome("unknown") unless original["attempted_at"] == ticket["attempted_at"]
     return outside_search_conflict unless original_slot_in_search?(original, ticket)
 
-    result_for(original)
+    result_for(original, check_calendar:)
   end
 
   def outside_search_conflict = outcome("conflict", "reason" => "original_outside_search")
