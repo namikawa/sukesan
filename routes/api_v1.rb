@@ -38,8 +38,8 @@ before "/api/*" do
                          %r{\A#{conversation_path}/conversation_[0-9a-f]{64}/actions\z}.match?(request.path_info)
     if request.post? && (conversation_write || request.path_info == "/api/v1/scheduling/bookings")
       api_error!(429, "rate_limited", "書き込みが多すぎます。") unless API_WRITE_LIMITER.allow?(limit_key)
-    elsif !request.get? && !(request.post? && ["/api/v1/scheduling/availability",
-                                               "#{conversation_path}/resolve"].include?(request.path_info))
+    elsif !request.get? && !(request.post? && ["/api/v1/scheduling/availability", "#{conversation_path}/resolve",
+                                               "#{conversation_path}/followup_cases"].include?(request.path_info))
       AuditLog.record(:api_scope_denied, ip: remote_addr, target: @api_label)
       api_error!(403, "insufficient_scope", "日程調整専用キーではこの操作を利用できません。")
     end

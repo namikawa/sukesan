@@ -50,6 +50,16 @@ module SchedulingConversationParams
     body
   end
 
+  def scheduling_followup_case_ids!(body)
+    invalid_conversation! unless body.keys.sort == %w[account ids] &&
+                                 conversation_id_value?(body["account"], SchedulingConversation::SLACK_ACCOUNT_PATTERN)
+    ids = body.fetch("ids")
+    pattern = SchedulingConversationStore::ID_PATTERN
+    invalid_conversation! unless ids.is_a?(Array) && ids.size <= 10 &&
+                                 ids.all? { |id| conversation_id_value?(id, pattern) }
+    ids.uniq
+  end
+
   private
 
   def validate_conversation_operation!(body)
@@ -139,9 +149,7 @@ module SchedulingConversationParams
     invalid_conversation! unless fields.all? { |field| conversation_id_value?(body[field], pattern) }
   end
 
-  def conversation_id_value?(value, pattern)
-    value.is_a?(String) && value.ascii_only? && pattern.match?(value)
-  end
+  def conversation_id_value?(value, pattern) = value.is_a?(String) && value.ascii_only? && pattern.match?(value)
 
   def conversation_text!(body, field)
     value = body[field]

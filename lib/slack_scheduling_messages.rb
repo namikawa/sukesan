@@ -5,7 +5,7 @@ module SlackSchedulingMessages # rubocop:disable Metrics/ModuleLength
   private
 
   def scan_messages(kind, oldest: nil, inclusive: false, context: nil, &)
-    format = kind == "reply" ? 5 : 2
+    format = kind == "reply" ? 9 : 2
     query = @state.slice("channel", "thread_ts").merge("format" => format, "kind" => kind, "oldest" => oldest,
                                                        "inclusive" => inclusive, "context" => context)
     scan = previous_message_scan(query)
@@ -58,6 +58,7 @@ module SlackSchedulingMessages # rubocop:disable Metrics/ModuleLength
 
   def observe_message_page(scan, page, &)
     messages = page.fetch("messages")
+    observe_followup_replies(messages) if scan.fetch("query")["kind"] == "reply"
     observations = messages.filter_map(&)
     scan = scan.merge("latest_ts" => latest_message_ts(scan, messages),
                       "fresh_sources" => observations.map { |entry| entry.fetch("source_ts") })
@@ -66,7 +67,9 @@ module SlackSchedulingMessages # rubocop:disable Metrics/ModuleLength
 
   def summarize_message_observations(scan, observations)
     if scan.fetch("query")["kind"] == "reply"
-      return summarize_reply_observations(scan, observations.reject { |entry| entry["prior"] })
+      replies = observations.reject { |entry| entry["prior"] }
+      files, regular = replies.partition { |message| message["file_only"] }
+      return summarize_reply_observations(remember_latest_file_reply(scan, files), regular)
     end
 
     scan.merge("matches" => merge_message_matches(scan.fetch("matches"), observations))
@@ -78,6 +81,13 @@ module SlackSchedulingMessages # rubocop:disable Metrics/ModuleLength
     scan = scan.merge("matches" => merge_message_matches(scan.fetch("matches"), ordinary),
                       "agreement" => agreements.last || scan["agreement"])
     remember_reply_versions(remember_early_replies(scan, early), new_replies)
+  end
+
+  def remember_latest_file_reply(scan, files)
+    return scan if files.empty?
+
+    latest = [*files.reverse, scan["latest_file_reply"]].compact.max_by { |reply| timestamp(reply.fetch("source_ts")) }
+    scan.merge("latest_file_reply" => latest)
   end
 
   def remember_early_replies(scan, replies)
@@ -102,7 +112,7 @@ module SlackSchedulingMessages # rubocop:disable Metrics/ModuleLength
     scan = scan_reply_tail(scan, &) if catch_up_replies?(scan)
     return unless scan
 
-    scan = resolve_early_replies(scan)
+    scan = include_file_followup(resolve_early_replies(scan))
     scan = verify_reply_references(scan, &)
     return unless scan
 
@@ -136,6 +146,20 @@ module SlackSchedulingMessages # rubocop:disable Metrics/ModuleLength
     matches = merge_message_matches(scan.fetch("matches"), newer)
     references = older.empty? ? [] : [early_agreement, *older]
     scan.merge("decision_matches" => matches, "early_references" => references)
+  end
+
+  def include_file_followup(scan)
+    attachment = scan["latest_file_reply"]
+    return scan unless attachment && attachment_after_agreement?(attachment, scan)
+
+    matches = merge_message_matches(reply_matches(scan), [attachment])
+    remember_reply_versions(scan.merge("decision_matches" => matches), [attachment])
+  end
+
+  def attachment_after_agreement?(attachment, scan)
+    choices = reply_matches(scan).select { |reply| booking_reply?(reply.fetch("parsed")) }
+    posted_at = timestamp(attachment.fetch("source_ts"))
+    [scan["agreement"], *choices].compact.any? { |choice| timestamp(choice.fetch("source_ts")) < posted_at }
   end
 
   def earlier_than_agreement?(reply, agreement)

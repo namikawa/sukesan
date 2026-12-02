@@ -7,9 +7,16 @@ require "json"
 require "tempfile"
 require_relative "scheduling_conversation_store"
 require_relative "slack_scheduling_workflow"
+require_relative "slack_scheduling_worker_followup"
 
 class SlackSchedulingWorker # rubocop:disable Metrics/ClassLength
+  include Followup
+
   class Error < StandardError; end
+
+  class FollowupConflict < Error; end
+
+  class PastFollowupDeadline < Error; end
 
   POLL_SECONDS = 60
   CASE_STATUSES = %w[active needs_attention completed closed].freeze
@@ -24,9 +31,17 @@ class SlackSchedulingWorker # rubocop:disable Metrics/ClassLength
     api = SchedulingAvailabilityClient.new(env:)
     slack = SlackSchedulingClient.new(env:)
     workflow = SlackSchedulingWorkflow.new(api:, slack:)
-    directory = env.fetch("SUKESAN_SLACK_STATE_DIR") { File.join(Dir.home, ".local/state/sukesan/slack") }
-    new(workflow:, directory:)
+    new(workflow:, directory: state_directory(env))
   end
+
+  def self.local_status(id: nil, env: ENV)
+    new(workflow: nil, directory: state_directory(env)).status(id:)
+  end
+
+  def self.state_directory(env)
+    env.fetch("SUKESAN_SLACK_STATE_DIR") { File.join(Dir.home, ".local/state/sukesan/slack") }
+  end
+  private_class_method :state_directory
 
   def initialize(workflow:, directory:)
     raise Error, INVALID_STORAGE unless directory.is_a?(String) && !directory.empty?
@@ -40,12 +55,14 @@ class SlackSchedulingWorker # rubocop:disable Metrics/ClassLength
     raise Error, INVALID_STORAGE, cause: nil
   end
 
-  def start(operation_id:, peer:, requester_name:, title:, duration_minutes:, start_date:, end_date:)
+  def start(operation_id:, peer:, requester_name:, title:, duration_minutes:, start_date:, end_date:, followup_at: nil)
     arguments = { operation_id:, peer:, requester_name:, title:, duration_minutes:, start_date:, end_date: }
     validate_start!(arguments)
+    deadline = normalize_followup_at(followup_at)
     operation = "start-#{Digest::SHA256.hexdigest(operation_id)}"
-    signature = Digest::SHA256.hexdigest(JSON.generate(arguments))
-    with_lock(operation) { start_with_intent(operation, signature, arguments) }
+    signed = deadline ? arguments.merge(followup_at: deadline) : arguments
+    signature = Digest::SHA256.hexdigest(JSON.generate(signed))
+    with_lock(operation) { start_with_intent(operation, signature, arguments, deadline) }
   rescue SlackSchedulingClient::RateLimited, SlackSchedulingClient::AccessDenied
     raise
   rescue SlackSchedulingClient::RequestError, SchedulingAvailabilityClient::RequestError, SlackSchedulingWorkflow::Error
@@ -138,28 +155,60 @@ class SlackSchedulingWorker # rubocop:disable Metrics/ClassLength
     { "cases" => results, "retry_after" => retry_after }
   end
 
-  def start_with_intent(operation, signature, arguments)
+  def start_with_intent(operation, signature, arguments, deadline)
     intent = read_json(operation)
     if intent
-      validate_intent!(intent, signature)
-      return read_case(intent.fetch("id")) if intent.key?("id")
+      cached = recover_start(intent, signature)
+      return snapshot(cached) if cached
     else
-      write_json(operation, { "signature" => signature })
+      validate_future_followup!(deadline)
     end
 
-    state = @workflow.start(**arguments)
+    state = submit_start(operation, intent, signature, arguments)
+    state = state.merge("followup_at" => deadline) if deadline
     id = state.fetch("id")
     validate_case_id!(id)
     state = with_lock(id) { initialize_case(id, state) }
     write_json(operation, { "signature" => signature, "id" => id })
-    state
+    snapshot(state)
   end
 
-  def validate_intent!(intent, signature)
-    raise Error, INVALID_STORAGE unless intent.is_a?(Hash) && ascii_match?(DIGEST, intent["signature"])
-    return if intent["signature"] == signature
+  def submit_start(operation, intent, signature, arguments)
+    fresh_binding = false
+    @workflow.start(**arguments) do |account, key_binding|
+      bind_start_intent(operation, intent, signature, account, key_binding)
+      fresh_binding = intent.nil?
+    end
+  rescue SchedulingAvailabilityClient::ConversationHTTPError => e
+    # 以前の開始 POST が成立している可能性がある場合は、今回の401でも元のキーとの紐付けを残す。
+    raise unless fresh_binding && e.message == "401"
 
-    raise Error, "同じ操作IDで入力を変更できません。"
+    File.unlink(File.join(@directory, "#{operation}.json"))
+    File.open(@directory, &:fsync)
+    raise Error, "日程調整専用キーを確認し、同じ操作IDと入力で再試行してください。", cause: nil
+  end
+
+  def recover_start(intent, signature)
+    raise Error, INVALID_STORAGE unless intent.is_a?(Hash) && ascii_match?(DIGEST, intent["signature"])
+    return unless intent.key?("id")
+
+    cached, = authorized_case(intent.fetch("id"))
+    validate_start_signature!(intent, signature)
+    cached
+  end
+
+  def bind_start_intent(operation, intent, signature, account, key_binding)
+    binding = { "account" => account, "key_binding" => key_binding }
+    if intent
+      raise Error, INVALID_CASE if intent.key?("binding") && intent["binding"] != binding
+
+      validate_start_signature!(intent, signature)
+    end
+    write_json(operation, { "signature" => signature, "binding" => binding }) unless intent&.key?("binding")
+  end
+
+  def validate_start_signature!(intent, signature)
+    raise Error, "同じ操作IDで入力を変更できません。" unless intent["signature"] == signature
   end
 
   def initialize_case(id, state)

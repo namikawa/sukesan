@@ -99,6 +99,15 @@ post "/api/v1/scheduling/conversations/resolve" do
   end
 end
 
+post "/api/v1/scheduling/conversations/followup_cases" do
+  body = api_json_body!
+  ids = scheduling_followup_case_ids!(body)
+  with_scheduling_conversation do
+    cases = SchedulingConversation.followup_cases(key_id: @scheduling_api_key_id, account: body.fetch("account"), ids:)
+    api_json("cases" => cases)
+  end
+end
+
 post "/api/v1/scheduling/conversations/:id/actions" do
   input = scheduling_conversation_action!(api_json_body!)
   with_scheduling_conversation { api_json(apply_scheduling_conversation_action(params[:id], input)) }

@@ -98,8 +98,7 @@ module SchedulingConversationMcpSchemas
     type: "object", oneOf: [*COMMON::BOOKING_RESULTS, COMMON.result_variant("no_record"), NO_SLOT,
                             COMMON.result_variant("conflict", { reason: { const: "request_unverifiable" } })]
   }.freeze
-  STATUSES = %w[started offer_ready offer_sending awaiting_reply needs_offer owner_approval_pending booking_pending
-                confirmed confirmation_sending completed closed].freeze
+  STATUSES = SchedulingAvailabilityClient::CONVERSATION_STATUSES
   SEND_STATES = %w[offer_sending confirmation_sending].freeze
   SNAPSHOT_FIELDS = DETAILS.merge(id: ID, status: { enum: STATUSES }, version: VERSION).freeze
   SNAPSHOT = SNAPSHOT_FIELDS.merge(

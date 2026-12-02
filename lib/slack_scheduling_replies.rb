@@ -10,9 +10,14 @@ module SlackSchedulingReplies # rubocop:disable Metrics/ModuleLength
     end
 
     scan = reply_scan
-    return true unless scan
+    unless scan
+      mark_followup_unchecked unless supersede
+      return true
+    end
 
-    apply_reply_scan?(scan, supersede:)
+    handled = apply_reply_scan?(scan, supersede:)
+    confirm_followup_wait unless handled || supersede
+    handled
   end
 
   def apply_reply_scan?(scan, supersede:)
@@ -113,7 +118,10 @@ module SlackSchedulingReplies # rubocop:disable Metrics/ModuleLength
   def reply_observations = @state.fetch("reply_observations")
 
   def reply_summary(message, frontier)
-    return unless peer_reply?(message)
+    return unless peer_thread_message?(message)
+
+    file_only = file_without_text?(message)
+    return unless file_only || human_message_subtype?(message)
 
     source_ts = message["ts"]
     instant = timestamp(source_ts)
@@ -122,7 +130,15 @@ module SlackSchedulingReplies # rubocop:disable Metrics/ModuleLength
     reply = observed_reply(message, source_ts, instant)
     return reply.merge("agreement" => true) if source_ts == agreement_ts
 
+    reply = tag_file_reply(reply) if file_only
     classify_reply(reply, instant, frontier)
+  end
+
+  def tag_file_reply(reply)
+    # 以前の合意や本文のある返信が添付だけに変わった場合も編集として照合する。
+    return reply if reply_observations.key?(reply.fetch("source_ts"))
+
+    reply.merge("file_only" => true)
   end
 
   def classify_reply(reply, instant, frontier)
@@ -140,10 +156,18 @@ module SlackSchedulingReplies # rubocop:disable Metrics/ModuleLength
     booking_reply?(parsed) || parsed["reply_kind"] == "declined"
   end
 
-  def peer_reply?(message)
+  def file_without_text?(message)
+    text = message["text"]
+    return false unless text.nil? || (text.is_a?(String) && text.strip.empty?)
+    return true if message["subtype"] == "file_share"
+
+    files = message["files"]
+    message["subtype"].nil? && files.is_a?(Array) && files.any?(Hash)
+  end
+
+  def peer_thread_message?(message)
     ordinary_message?(message) && message["user"] == @state["peer"] &&
-      message.values_at("bot_id", "app_id").all?(&:nil?) && message["thread_ts"] == @state["thread_ts"] &&
-      human_message_subtype?(message)
+      message.values_at("bot_id", "app_id").all?(&:nil?) && message["thread_ts"] == @state["thread_ts"]
   end
 
   def human_message_subtype?(message)

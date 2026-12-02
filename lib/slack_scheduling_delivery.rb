@@ -102,12 +102,11 @@ module SlackSchedulingDelivery # rubocop:disable Metrics/ModuleLength
 
   def post_delivery
     text = delivery_text
-    save_delivery("stage" => "posting")
+    save_delivery("stage" => "posting", "followup_tracked" => true)
     sent = send_to_slack(text)
     return hold("delivery_unconfirmed") unless timestamp(sent)
 
-    save_delivery("stage" => "sent", "message_ts" => sent)
-    record_delivery
+    finish_confirmed_post(sent)
   end
 
   def send_to_slack(text)
@@ -145,20 +144,40 @@ module SlackSchedulingDelivery # rubocop:disable Metrics/ModuleLength
     matches = scan.fetch("matches")
     return hold("delivery_unconfirmed") unless matches.size == 1
 
-    save_delivery("stage" => "sent", "message_ts" => matches.first.fetch("ts"))
+    finish_confirmed_post(matches.first.fetch("ts"))
+  end
+
+  def finish_confirmed_post(sent)
+    return record_clarification(sent) if clarification?
+
+    save_sent_delivery(sent)
     record_delivery
   end
 
-  def same_delivery?(message)
+  def save_sent_delivery(sent)
+    changes = { "delivery" => delivery.merge("stage" => "sent", "message_ts" => sent) }
+    changes.merge!(posted_followup_wait(offer_wait_kind, sent)) if delivery["kind"] == "offer"
+    update(changes)
+  end
+
+  def posted_followup_wait(kind, sent)
+    return {} if followup_wait_matches?(kind, sent)
+
+    delivery["followup_tracked"] == true ? new_followup_wait(kind, sent) : restore_followup_wait(kind, sent)
+  end
+
+  def offer_wait_kind = @state["offer_ts"] ? "counteroffer" : "initial_offer"
+
+  def same_delivery?(message, marker: block_id)
     return false unless ordinary_message?(message) && message["edited"].nil? && bot_author?(message) &&
                         timestamp(message["ts"])
     return false unless delivery_thread?(message)
 
-    marked_delivery?(message["blocks"])
+    marked_delivery?(message["blocks"], marker)
   end
 
-  def marked_delivery?(blocks)
-    blocks.is_a?(Array) && blocks.any? { |block| block.is_a?(Hash) && block["block_id"] == block_id }
+  def marked_delivery?(blocks, marker)
+    blocks.is_a?(Array) && blocks.any? { |block| block.is_a?(Hash) && block["block_id"] == marker }
   end
 
   def delivery_thread?(message)
@@ -193,7 +212,8 @@ module SlackSchedulingDelivery # rubocop:disable Metrics/ModuleLength
     return hold("delivery_conflict") unless ready_to_send?
     return hold("delivery_unconfirmed") unless timestamp(sent)
 
-    update("delivery" => nil, "notice" => nil, "clarification_ts" => sent)
+    changes = { "delivery" => nil, "notice" => nil, "clarification_ts" => sent }
+    update(posted_followup_wait("clarification", sent).merge(changes))
   end
 
   def record_sent(sent, thread_id)
@@ -203,17 +223,19 @@ module SlackSchedulingDelivery # rubocop:disable Metrics/ModuleLength
   end
 
   def finish_recording(sent, thread_id)
-    if delivery.fetch("kind") == "offer"
-      offset = delivery.fetch("offset")
-      count = @record.dig("offer", "slots").size
-      # 再提案の投稿までに届いた返信を既読にしない。
-      after_ts = @state["after_ts"] || @state["offer_ts"] || sent
-      changes = { "thread_ts" => thread_id, "offer_ts" => sent, "after_ts" => after_ts, "offer_offset" => offset,
-                  "next_offset" => offset + count, "delivery" => nil, "notice" => nil }
-      update(reset_reply_tracking.merge(changes, "reply_tracking_offer_ts" => sent))
-    else
-      update(reset_reply_tracking.merge("status" => "completed", "delivery" => nil, "notice" => nil))
-    end
+    return finish_offer_recording(sent, thread_id) if delivery.fetch("kind") == "offer"
+
+    update(reset_reply_tracking.merge("status" => "completed", "delivery" => nil, "notice" => nil))
+  end
+
+  def finish_offer_recording(sent, thread_id)
+    offset = delivery.fetch("offset")
+    count = @record.dig("offer", "slots").size
+    # 再提案の投稿までに届いた返信を既読にしない。
+    after_ts = @state["after_ts"] || @state["offer_ts"] || sent
+    changes = { "thread_ts" => thread_id, "offer_ts" => sent, "after_ts" => after_ts, "offer_offset" => offset,
+                "next_offset" => offset + count, "delivery" => nil, "notice" => nil, "reply_tracking_offer_ts" => sent }
+    update(reset_reply_tracking.merge(posted_followup_wait(offer_wait_kind, sent), changes))
   end
 
   def recorded_as?(thread_id, sent)

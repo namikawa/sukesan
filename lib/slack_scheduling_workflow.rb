@@ -7,6 +7,7 @@ require_relative "scheduling_availability_client"
 require_relative "scheduling_time_windows"
 require_relative "slack_scheduling_client"
 require_relative "slack_scheduling_delivery"
+require_relative "slack_scheduling_followup"
 require_relative "slack_scheduling_messages"
 require_relative "slack_scheduling_reply"
 require_relative "slack_scheduling_replies"
@@ -30,6 +31,7 @@ class SlackSchedulingWorkflow
     end
 
     account = self.class.account(auth)
+    yield account, @api.start_key_binding(operation_id) if block_given?
     metadata = { "account" => account, "peer" => peer, "start_date" => start_date, "end_date" => end_date }
     record = @api.start_conversation(metadata.merge("operation_id" => operation_id, "requester_name" => requester_name,
                                                     "title" => title, "duration_minutes" => duration_minutes))
@@ -41,6 +43,13 @@ class SlackSchedulingWorkflow
     return state unless state["status"] == "active"
 
     Turn.new(api: @api, slack: @slack, state:, save:).run
+  end
+
+  def followup_cases
+    account = self.class.account(@slack.auth_test)
+    ids = yield account
+    batches = ids.empty? ? [[]] : ids.each_slice(10)
+    batches.flat_map { |batch| @api.followup_cases(account:, ids: batch) }
   end
 
   def self.account(auth)
@@ -75,6 +84,7 @@ class SlackSchedulingWorkflow
   # ワーカーが案件をロックした間にのみ使う、1回分の進行状態。
   class Turn
     include SlackSchedulingDelivery
+    include SlackSchedulingFollowup
     include SlackSchedulingMessages
     include SlackSchedulingReplies
 
@@ -90,24 +100,30 @@ class SlackSchedulingWorkflow
 
     def run
       @auth = @slack.auth_test
-      return hold("slack_account_changed") if SlackSchedulingWorkflow.account(@auth) != @state.fetch("account")
+      account = SlackSchedulingWorkflow.account(@auth)
+      return hold("slack_account_changed", history_unchecked: true) if account != @state.fetch("account")
 
       @record = @api.get_conversation(id: @state.fetch("id"))
       return hold("conversation_mismatch") unless matching_conversation?(@record)
 
-      finish_delivery_or_progress unless reconcile_reply
-      @state
+      progress_conversation
     rescue API::ConversationHTTPError => e
+      mark_followup_unchecked if e.message == "401" && @record.nil?
       handle_api_error(e)
     rescue SlackSchedulingClient::AccessDenied
-      hold("slack_access_denied")
+      hold("slack_access_denied", history_unchecked: true)
     end
 
     private
 
-    def finish_delivery_or_progress
-      @state["delivery"] ? finish_delivery : progress
+    def progress_conversation
+      retire_followup_wait(@record["status"])
+      finish_delivery_or_progress unless reconcile_reply
+      @state["followup_delivery"] ? recover_pending_followup : send_due_followup
+      @state
     end
+
+    def finish_delivery_or_progress = @state["delivery"] ? finish_delivery : progress
 
     def progress
       case @record["status"]
@@ -179,7 +195,13 @@ class SlackSchedulingWorkflow
     end
 
     def wait_for_reply
-      @record["status"] == "awaiting_reply" ? handle_new_replies? : check_approval
+      return check_approval unless @record["status"] == "awaiting_reply"
+
+      prepare_followup_wait
+      handle_new_replies?
+    rescue SlackSchedulingClient::RequestError
+      mark_followup_unchecked
+      raise
     end
 
     def check_approval
@@ -230,7 +252,10 @@ class SlackSchedulingWorkflow
       record.slice(*fields) == @state.slice(*fields)
     end
 
-    def hold(notice) = update("status" => "needs_attention", "notice" => notice)
+    def hold(notice, history_unchecked: false)
+      mark_followup_unchecked if history_unchecked
+      update("status" => "needs_attention", "notice" => notice)
+    end
 
     def update(changes)
       updated = @state.merge(changes)

@@ -170,6 +170,67 @@ RSpec.describe "日程調整専用 API の会話" do
     expect(last_response.status).to eq(404)
   end
 
+  describe "Slack 案件の一括照会" do
+    let(:account) { "slack:TTEAM:UBOT" }
+    let(:peer) { "UPEER" }
+    let(:title) { "<script>alert(1)</script>" }
+    let(:contact) { { account:, peer: } }
+
+    def followup_cases(ids, credentials: auth, **params)
+      post "#{path}/followup_cases", JSON.generate({ account:, ids: }.merge(params)), credentials
+      body
+    end
+
+    it "認証したキーの発行と指定された Bot の両方が一致する案件の必要項目だけを返す" do
+      record = offer(start(title:))
+      id = record.fetch("id")
+      other_bot = start(operation_id: "another-account", account: "slack:TTEAM:UOTHER")
+      details = { "account" => account, "peer" => peer, "title" => "別の会話" }
+      foreign = SchedulingConversation.create(key_id: "second", operation_id: "initial", attributes: details)
+      expect(followup_cases([id, id, other_bot.fetch("id"), foreign.fetch("id"), "conversation_#{'f' * 64}"])).to eq(
+        "cases" => [{ "id" => id, "account" => account, "peer" => peer, "title" => title, "status" => "awaiting_reply",
+                      "thread_id" => "thread", "offer_message_id" => "proposal" }]
+      )
+      expect(last_response.media_type).to eq("application/json")
+      expect(last_response.headers["Cache-Control"]).to eq("no-store")
+      expect(followup_cases([id], credentials: bearer(other_key))).to eq("cases" => [])
+    end
+
+    it "空の照会も認証し、参照のレート制限だけを適用する" do
+      allow(API_WRITE_LIMITER).to receive(:allow?).and_return(false)
+      expect(followup_cases([])).to eq("cases" => [])
+      expect(followup_cases([], credentials: bearer("n" * 64)).dig("error", "code")).to eq("unauthorized")
+      login_admin!
+      expect(followup_cases([], credentials: {}).dig("error", "code")).to eq("unauthorized")
+
+      SettingsStore.update do |settings|
+        [settings.merge("scheduling_api_keys" => settings.fetch("scheduling_api_keys").except("MCP")), nil]
+      end
+      expect(followup_cases([]).dig("error", "code")).to eq("unauthorized")
+      expect(last_response.status).to eq(401)
+    end
+
+    it "10件を受け付け、不正な入力を保存先へ渡さない" do
+      id = "conversation_#{'f' * 64}"
+      expect(followup_cases([id] * 10)).to eq("cases" => [])
+      expect(SchedulingConversationStore).not_to receive(:fetch)
+      [nil, id, [nil], ["invalid"], [id] * 11].each do |ids|
+        expect(followup_cases(ids).dig("error", "code")).to eq("invalid_params")
+      end
+      expect(followup_cases([], account: "mail:owner@example.test").dig("error", "code")).to eq("invalid_params")
+      expect(followup_cases([], extra: "<script>1</script>").dig("error", "code")).to eq("invalid_params")
+      expect(last_response.body).not_to include("<script>")
+    end
+
+    it "保存先の障害を空の結果とは区別する" do
+      record = start
+      allow(SchedulingConversationStore).to receive(:fetch).and_raise(IOError, "非公開の詳細")
+      expect(followup_cases([record.fetch("id")]).dig("error", "code")).to eq("conversation_unavailable")
+      expect(last_response.status).to eq(503)
+      expect(last_response.body).not_to include("非公開の詳細")
+    end
+  end
+
   it "開始内容の変更、候補外の時刻、未送信メッセージの申告、古い更新を適用しない" do
     record = start
     post path, JSON.generate(initial.merge(title: "異なる予定")), auth
