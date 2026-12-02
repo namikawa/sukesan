@@ -1,0 +1,62 @@
+<%== page_header(title: "Slack予約の変更・取消", logout: true) %>
+<%== flash_messages %>
+<p class="block"><a href="/admin/scheduling/booking-changes">依頼一覧へ戻る</a></p>
+<h2 class="title is-5"><%= @ticket["title"] %>（<%= @ticket["requester"] %>）</h2>
+<dl class="block">
+  <dt>相手からの依頼</dt><dd><%= BookingChangeLabels::KINDS[@change["kind"]] %></dd>
+  <dt>手配の状態</dt><dd><%= BookingChangeLabels::STATUSES[@change["status"]] %></dd>
+  <% { "original" => "元の予約日時", "destination" => "選んだ変更先", "actual_slot" => "記録した実日時",
+       "observed_slot" => "配信前に確認した実日時" }.each do |key, label| %>
+    <% if (slot = @change[key]) %>
+      <dt><%= label %>（日本時間）</dt>
+      <dd><%= owner_change_time(slot.fetch("starts_at")) %> 〜 <%= owner_change_time(slot.fetch("ends_at")) %></dd>
+    <% end %>
+  <% end %>
+  <dt>所有者へのSlack通知</dt><dd><%= BookingChangeLabels::DELIVERIES[@change["owner_delivery"]] %></dd>
+  <dt>相手への結果連絡</dt><dd><%= BookingChangeLabels::DELIVERIES[@change["peer_delivery"]] %></dd>
+</dl>
+<% issues = SchedulingBookingChange.owner_notice_issues(@ticket.fetch("booking_change")) %>
+<% unless issues.empty? %>
+  <h3 class="title is-6">受付を確認できていない所有者向け通知</h3>
+  <ul class="block">
+    <% issues.each do |notice| %>
+      <li><strong><%= BookingChangeLabels::DELIVERIES[notice["state"]] %></strong><pre><%= notice["text"] %></pre></li>
+    <% end %>
+  </ul>
+<% end %>
+<% [@change["reason"], @change["result_hold_reason"]].compact.uniq.each do |reason| %>
+  <p class="notification"><%= BookingChangeLabels.reason(reason) %></p>
+<% end %>
+<% if @change["approval_required"] || @change["resolvable"] %>
+  <% resolve = @change["resolvable"] %>
+  <form method="post" action="<%= request.path %>/<%= resolve ? "resolve" : "approve" %>">
+    <input type="hidden" name="authenticity_token" value="<%= csrf_token %>">
+    <input type="hidden" name="expected_version" value="<%= @change.fetch("version") %>">
+    <input type="hidden" name="change_id" value="<%= @change.fetch("id") %>">
+    <% if resolve %>
+      <fieldset class="block">
+        <legend>元のGoogleカレンダーで確認した結果</legend>
+        <label><input type="radio" name="outcome" value="unchanged" required> 元の日時に予定が残っている</label><br>
+        <% if @change.fetch("resolvable_outcomes").include?("cancelled") %>
+          <label><input type="radio" name="outcome" value="cancelled" required> この予約の取消が成立した</label><br>
+        <% elsif @change.fetch("resolvable_outcomes").include?("rescheduled") %>
+          <label><input type="radio" name="outcome" value="rescheduled" required> 同じ予定が上記の変更先に移った</label><br>
+        <% end %>
+        <% if @change.fetch("resolvable_outcomes").include?("moved") %>
+          <label><input type="radio" name="outcome" value="moved" required> 同じ予定が別の日時に残っている</label>
+          <div class="field block">
+            <label class="label" for="actual-starts-at">実際の開始（日本時間）</label>
+            <input class="input" type="datetime-local" id="actual-starts-at" name="actual_starts_at" step="1">
+            <label class="label" for="actual-ends-at">実際の終了（日本時間）</label>
+            <input class="input" type="datetime-local" id="actual-ends-at" name="actual_ends_at" step="1">
+          </div>
+        <% end %>
+      </fieldset>
+      <label class="block"><input type="checkbox" name="verified" value="yes" required> 対象の予定と結果を確認しました。記録すると保護枠を解放します。</label>
+      <button type="submit" class="button is-primary">確認した結果を記録する</button>
+    <% else %>
+      <p class="block">承認すると、秘書が相手の最新の返信とカレンダーを再確認して手配します。</p>
+      <button type="submit" class="button is-primary">この日時の<%= BookingChangeLabels::KINDS[@change.fetch("kind")] %>を承認する</button>
+    <% end %>
+  </form>
+<% end %>

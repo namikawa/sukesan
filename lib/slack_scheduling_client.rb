@@ -103,8 +103,8 @@ class SlackSchedulingClient # rubocop:disable Metrics/ClassLength
     conversation_page("conversations.history", { channel:, oldest:, cursor: })
   end
 
-  def all_replies(channel:, thread_ts:, oldest: nil)
-    all_messages { |cursor| replies(channel:, thread_ts:, oldest:, cursor:) }
+  def all_replies(channel:, thread_ts:, oldest: nil, inclusive: false)
+    all_messages { |cursor| replies(channel:, thread_ts:, oldest:, cursor:, inclusive:) }
   end
 
   def all_history(channel:, oldest: nil)

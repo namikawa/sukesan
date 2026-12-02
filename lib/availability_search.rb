@@ -38,10 +38,11 @@ class AvailabilitySearch
   end
 
   # calendar_client は list_events(time_min:, time_max:) に応答するもの（例: GoogleCalendarClient）。
-  def initialize(settings:, calendar_client:, pending_events: nil)
+  def initialize(settings:, calendar_client:, pending_events: nil, step_minutes: FreeSlotFinder::STEP_MINUTES)
     @settings = settings
     @calendar_client = calendar_client
     @pending_events = pending_events
+    @step_minutes = step_minutes
   end
 
   # 期間（YYYY-MM-DD 文字列）と必要分数から、日付ごとの空き候補を返す。
@@ -132,7 +133,7 @@ class AvailabilitySearch
       business_days: @settings["business_days"],
       lunch_start: @settings["lunch_start"],
       lunch_end: @settings["lunch_end"],
-      lunch_minutes: @settings["lunch_minutes"]
+      lunch_minutes: @settings["lunch_minutes"], step_minutes: @step_minutes
     )
   end
 

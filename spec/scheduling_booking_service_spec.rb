@@ -8,6 +8,8 @@ RSpec.describe SchedulingBookingService do
   let(:ends_at) { starts_at + (30 * 60) }
   let(:offered) { FreeSlotFinder::Slot.new(starts_at: starts_at, ends_at: ends_at) }
   let(:calendar) { instance_double(GoogleCalendarClient, list_events: []) }
+  let(:event_etag) { '"initial-version"' }
+  let(:edited_etag) { '"edited-version"' }
   let(:policy) { { "auto_confirm" => true, "allow_attendees" => true } }
   let(:settings) { SettingsStore::DEFAULT.merge(SchedulingPolicy::FIELD => policy) }
   let(:request_id) { issue_request }
@@ -16,6 +18,7 @@ RSpec.describe SchedulingBookingService do
     { "requester_name" => "依頼者", "title" => "打ち合わせ",
       "selected_starts" => [starts_at.getutc.iso8601], "attendees" => [], "send_invites" => false }
   end
+  let(:conversation_intent) { intent.merge("conversation_id" => "original-conversation") }
   let(:window_intent) do
     intent.except("selected_starts").merge(
       "windows" => [{ "starts_at" => starts_at.getutc.iso8601, "ends_at" => (ends_at + 3600).getutc.iso8601 }]
@@ -54,9 +57,13 @@ RSpec.describe SchedulingBookingService do
       "end" => { "dateTime" => finish.getutc.iso8601 } }
   end
 
-  def allow_create
+  def event_version_fields(etag = event_etag)
+    { "etag" => etag, "organizer" => { "self" => true } }
+  end
+
+  def allow_create(fields = {})
     allow(calendar).to receive(:create_event) do |event, id:, **|
-      google_event(id: id, start: event.starts_at, finish: event.ends_at)
+      google_event(id: id, start: event.starts_at, finish: event.ends_at).merge(fields)
     end
   end
 
@@ -135,23 +142,25 @@ RSpec.describe SchedulingBookingService do
     expect { booking(request: read_only_id) }.to raise_error(described_class::NotFound)
   end
 
-  it "送信前に意図と選定枠を保存し、成功後の同じ予約は通知と招待を再送しない" do
-    agreement = intent.merge("attendees" => %w[Guest@example.com owner@example.com], "send_invites" => true)
+  it "送信前に意図と選定枠を保存し、初回の確定と同時にGoogle予定の版を保存する" do
+    agreement = conversation_intent.merge("attendees" => %w[Guest@example.com owner@example.com],
+                                          "send_invites" => true)
     expect(calendar).to receive(:create_event).once do |event, id:, attendees:, send_updates:|
       expect(ticket).to include(
         "status" => "scheduling_pending", "attempted_at" => now.iso8601, "event_id" => id,
         "scheduling_intent" => agreement, "slot_start" => starts_at.iso8601, "slot_end" => ends_at.iso8601
       )
+      expect(ticket).not_to have_key("scheduling_event_etag")
       expect(TicketStore.all(now: now)).to be_empty
       expect(event).to have_attributes(starts_at: starts_at, ends_at: ends_at)
       expect(attendees).to eq(%w[Owner@example.com Guest@example.com])
       expect(send_updates).to eq("all")
-      google_event(id: id)
+      google_event(id: id).merge(event_version_fields)
     end
 
     notifications = []
     result = booking(agreement: agreement) do |record|
-      expect(ticket["status"]).to eq("used")
+      expect(ticket).to include("status" => "used", "scheduling_event_etag" => event_etag)
       notifications << record
     end
     expect(result).to eq(
@@ -168,6 +177,59 @@ RSpec.describe SchedulingBookingService do
       "status" => "conflict", "reason" => "content_mismatch"
     )
     expect(calendar).to have_received(:list_events).once
+  end
+
+  {
+    "ETagのない予定" => { "etag" => nil },
+    "弱いETag" => { "etag" => 'W/"weak"' },
+    "ワイルドカードのETag" => { "etag" => "*" },
+    "引用符のないETag" => { "etag" => "unquoted" },
+    "改行を含むETag" => { "etag" => "\"version\"\n" },
+    "繰り返しの親予定" => { "recurrence" => ["RRULE:FREQ=WEEKLY"] },
+    "繰り返しの個別回" => { "recurringEventId" => "recurring-parent" },
+    "元の開始日時を持つ個別回" => { "originalStartTime" => { "dateTime" => "2026-06-22T01:00:00Z" } },
+    "別カレンダーが主催する予定" => { "organizer" => { "self" => false } },
+    "主催カレンダーが不明な予定" => { "organizer" => {} },
+    "終了時刻が未指定の予定" => { "endTimeUnspecified" => true }
+  }.each do |scenario, fields|
+    it "#{scenario}の作成応答でも予約を確定してGoogle予定の版は保存しない" do
+      allow_create(event_version_fields.merge(fields))
+      expect(calendar).not_to receive(:get_event)
+
+      expect(booking(agreement: conversation_intent)).to include("status" => "confirmed")
+      expect(ticket).to include("status" => "used")
+      expect(ticket).not_to have_key("scheduling_event_etag")
+    end
+  end
+
+  it "会話を経由しない予約ではGoogle予定の版を保存しない" do
+    allow_create(event_version_fields)
+
+    expect(booking).to include("status" => "confirmed")
+    expect(ticket).not_to have_key("scheduling_event_etag")
+  end
+
+  it "旧形式の確定済み会話予約に後日の照合でGoogle予定の版を補わない" do
+    allow_create
+    result = booking(agreement: conversation_intent)
+    expect(result).to include("status" => "confirmed")
+
+    fetched_event = google_event.merge(event_version_fields(edited_etag))
+    allow(calendar).to receive(:get_event).with(ticket.fetch("event_id")).and_return(fetched_event)
+    expect(service.lookup(request_id: request_id, check_calendar: true)).to eq(result)
+    expect(booking(agreement: conversation_intent)).to eq(result)
+    expect(ticket).not_to have_key("scheduling_event_etag")
+  end
+
+  it "確定後の照会でGoogle予定の版が変わっても初回確定時の版を保持する" do
+    allow_create(event_version_fields)
+    result = booking(agreement: conversation_intent)
+    expect(result).to include("status" => "confirmed")
+
+    fetched_event = google_event.merge(event_version_fields(edited_etag))
+    allow(calendar).to receive(:get_event).with(ticket.fetch("event_id")).and_return(fetched_event)
+    expect(service.lookup(request_id: request_id, check_calendar: true)).to eq(result)
+    expect(ticket).to include("scheduling_event_etag" => event_etag)
   end
 
   it "明示した候補が埋まったら別の枠を使わない" do
@@ -363,16 +425,19 @@ RSpec.describe SchedulingBookingService do
   end
 
   it "送信後の確定保存に失敗したら照会で回復するまで成功を返さない" do
-    allow_create
+    allow_create(event_version_fields)
     allow(TicketStore).to receive(:update_scheduling!).and_wrap_original do |original, *args, **kwargs|
       kwargs[:from] == "scheduling_pending" ? false : original.call(*args, **kwargs)
     end
 
-    expect(booking { raise "unexpected notification" }).to eq("status" => "unknown")
+    expect(booking(agreement: conversation_intent) { raise "unexpected notification" }).to eq("status" => "unknown")
     expect(TicketStore.all(now: now)).to be_empty
+    expect(ticket).not_to have_key("scheduling_event_etag")
     allow(TicketStore).to receive(:update_scheduling!).and_call_original
-    allow(calendar).to receive(:get_event).with(ticket.fetch("event_id")).and_return(google_event)
+    fetched_event = google_event.merge(event_version_fields(edited_etag))
+    allow(calendar).to receive(:get_event).with(ticket.fetch("event_id")).and_return(fetched_event)
     expect(service.lookup(request_id: request_id)).to include("status" => "confirmed")
+    expect(ticket).to include("scheduling_event_etag" => edited_etag)
     expect(calendar).to have_received(:create_event).once
   end
 
@@ -381,13 +446,14 @@ RSpec.describe SchedulingBookingService do
     it "#{confirmation}の保存応答を失っても発行済みの同じ合意で招待を重ねない" do
       request_id
       duplicate = issue_request
-      agreement = window_intent.merge("attendees" => ["guest@example.test"], "send_invites" => true)
+      agreement = window_intent.merge("conversation_id" => "original-conversation",
+                                      "attendees" => ["guest@example.test"], "send_invites" => true)
       allow(calendar).to receive(:create_event) do |_event, id:, **|
         raise Timeout::Error if immediate_lookup
 
-        google_event(id: id)
+        google_event(id: id).merge(event_version_fields)
       end
-      allow(calendar).to receive(:get_event) { |id| google_event(id: id) }
+      allow(calendar).to receive(:get_event) { |id| google_event(id: id).merge(event_version_fields(edited_etag)) }
       allow(TicketStore).to receive(:update_scheduling!).and_wrap_original do |save, *args, **kwargs|
         stored = save.call(*args, **kwargs)
         next stored unless kwargs[:attrs]["status"] == "used"
@@ -410,6 +476,9 @@ RSpec.describe SchedulingBookingService do
       )
       allow(TicketStore).to receive(:update_scheduling!).and_call_original
       expect(booking(booking_service, request: duplicate, agreement: agreement)).to eq(confirmed)
+      expected_etag = immediate_lookup ? edited_etag : event_etag
+      expect(ticket).to include("scheduling_event_etag" => expected_etag)
+      expect(record(duplicate)).not_to have_key("scheduling_event_etag")
       expect(confirmations).to eq([confirmed.fetch("booking_id")])
       expect(calendar).to have_received(:create_event).with(
         anything, id: ticket.fetch("event_id"), attendees: ["Owner@example.com", "guest@example.test"],
@@ -453,16 +522,27 @@ RSpec.describe SchedulingBookingService do
     expect(calendar).to receive(:create_event).once.and_raise(Timeout::Error)
     allow(calendar).to receive(:get_event).and_return(nil)
 
-    expect(booking).to eq("status" => "unknown")
+    expect(booking(agreement: conversation_intent)).to eq("status" => "unknown")
     expect(ticket["status"]).to eq("scheduling_pending")
-    expect(booking).to eq("status" => "unknown")
+    expect(booking(agreement: conversation_intent)).to eq("status" => "unknown")
     id = ticket.fetch("event_id")
     different_events = [google_event(start: starts_at + 1), google_event(id: "other-id"),
                         google_event.merge("status" => "cancelled")]
-    allow(calendar).to receive(:get_event).with(id).and_return(*different_events, google_event)
+    fetched_event = google_event.merge(event_version_fields)
+    allow(calendar).to receive(:get_event).with(id).and_return(*different_events, fetched_event)
     different_events.size.times { expect(service.lookup(request_id: request_id)).to eq("status" => "unknown") }
     expect(service.lookup(request_id: request_id)).to include("status" => "confirmed")
-    expect(ticket["status"]).to eq("used")
+    expect(ticket).to include("status" => "used", "scheduling_event_etag" => event_etag)
+  end
+
+  it "作成結果の再照合で主催者を確かめられない予定は変更用の版を保存しない" do
+    expect(calendar).to receive(:create_event).once.and_raise(Timeout::Error)
+    allow(calendar).to receive(:get_event) do |id|
+      google_event(id:).merge(event_version_fields, "organizer" => { "self" => false })
+    end
+
+    expect(booking(agreement: conversation_intent)).to include("status" => "confirmed")
+    expect(ticket).not_to have_key("scheduling_event_etag")
   end
 
   it "同じ内容の再送で保留中の予約を確認できても通知しない" do

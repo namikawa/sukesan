@@ -28,8 +28,10 @@ module AuthHelpers
   end
 
   # ログイン後の戻り先は管理ページと、案件 ID が確定した承認ページに限る。
-  LOGIN_RETURN_PATHS = ["/admin", "/tickets", "/settings", "/sync"].freeze
+  LOGIN_RETURN_PATHS = ["/admin", "/tickets", "/settings", "/sync", "/admin/scheduling/booking-changes"].freeze
   APPROVAL_PATH = %r{\A/admin/scheduling/conversations/conversation_[0-9a-f]{64}/approval\z}
+
+  CHANGE_PATH = %r{\A/admin/scheduling/booking-changes/conversation_[0-9a-f]{64}\z}
 
   # ログインフォームの return_to（hidden フィールド）を検証して戻り先パスを返す。
   # 許可リストと完全一致する値のみ受け入れ、それ以外（空・外部 URL・`//evil.example` の
@@ -37,7 +39,7 @@ module AuthHelpers
   # （deny-by-default。open redirect をここで構造的に防ぐ）。
   def login_return_to(value)
     path = value.to_s
-    LOGIN_RETURN_PATHS.include?(path) || APPROVAL_PATH.match?(path) ? path : "/admin"
+    LOGIN_RETURN_PATHS.include?(path) || APPROVAL_PATH.match?(path) || CHANGE_PATH.match?(path) ? path : "/admin"
   end
 
   # 入力されたパスワードを、ENV の bcrypt ダイジェスト（ADMIN_PASSWORD_DIGEST）と照合する。

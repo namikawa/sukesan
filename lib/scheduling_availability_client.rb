@@ -90,8 +90,10 @@ class SchedulingAvailabilityClient # rubocop:disable Metrics/ClassLength
     OpenSSL::HMAC.hexdigest("SHA256", @key, "sukesan-slack-start/v1:#{operation_id}")
   end
 
-  def get_conversation(id:)
-    request = Net::HTTP::Get.new(conversation_path(id), request_headers)
+  def get_conversation(id:, booking_change_intake: false)
+    path = conversation_path(id)
+    path += "?booking_change_intake=1" if booking_change_intake == true
+    request = Net::HTTP::Get.new(path, request_headers)
     conversation_response(request)
   end
 
@@ -106,6 +108,10 @@ class SchedulingAvailabilityClient # rubocop:disable Metrics/ClassLength
 
   def advance_conversation(id:, operation:)
     conversation_response(json_post("#{conversation_path(id)}/actions", operation))
+  end
+
+  def advance_booking_change(id:, operation:)
+    conversation_response(json_post("#{conversation_path(id)}/booking-change", operation))
   end
 
   private

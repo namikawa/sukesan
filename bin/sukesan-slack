@@ -5,10 +5,12 @@ ENV["BUNDLE_GEMFILE"] = File.expand_path("../Gemfile", __dir__)
 require "bundler/setup"
 require "json"
 require "optparse"
+require_relative "../lib/slack_scheduling_booking_change"
 require_relative "../lib/slack_scheduling_worker"
 
 class SlackSchedulingCommand
   START_OPTIONS = %i[operation_id peer requester_name title duration_minutes start_date end_date].freeze
+  CHANGE_UNCONFIRMED = "Slack の確定連絡への変更・取消の希望を確認できませんでした。案件 ID とワーカーの設定を確認してください。"
   USAGE = <<~TEXT
     使い方
       bin/sukesan-slack start --operation-id ID --peer USER --requester-name NAME --title TITLE
@@ -22,6 +24,9 @@ class SlackSchedulingCommand
       bin/sukesan-slack detail ID
       bin/sukesan-slack followup ID VERSION DATETIME
       bin/sukesan-slack followup ID VERSION --clear
+      bin/sukesan-slack change-request ID
+
+    change-request は Slack の確定連絡への相手の日程変更・取消の希望を照会します。
   TEXT
 
   def call(args)
@@ -48,6 +53,7 @@ class SlackSchedulingCommand
     when "status", "resume", "detail" then inspect_case(command, args)
     when "waiting" then waiting(args)
     when "followup" then followup(args)
+    when "change-request" then booking_change_request(args)
     else abort USAGE
     end
   end
@@ -111,6 +117,28 @@ class SlackSchedulingCommand
     id, version, deadline = args
     followup_at = deadline unless deadline == "--clear"
     puts JSON.generate(worker.set_followup(id:, version:, followup_at:))
+  end
+
+  def booking_change_request(args)
+    id = args.first
+    abort USAGE unless args.length == 1 && id.ascii_only? && SlackSchedulingWorker::CASE_ID.match?(id)
+
+    puts JSON.generate(confirmed_change_request(id))
+  end
+
+  def confirmed_change_request(id)
+    result = worker.booking_change_request(id:)
+    if result.is_a?(Hash) && result["id"] == id && SlackSchedulingBookingChange::STATUSES.include?(result["request_status"])
+      return result.slice("id", "request_status")
+    end
+
+    abort CHANGE_UNCONFIRMED
+  rescue SlackSchedulingClient::AccessDenied
+    abort SlackSchedulingClient::ACCESS_DENIED
+  rescue SlackSchedulingClient::RateLimited
+    raise
+  rescue StandardError
+    abort CHANGE_UNCONFIRMED
   end
 
   def worker = SlackSchedulingWorker.from_env

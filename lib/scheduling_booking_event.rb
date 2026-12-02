@@ -15,28 +15,31 @@ class SchedulingBookingEvent
   def register(slot)
     send_updates = @ticket.fetch("scheduling_intent").fetch("send_invites") ? "all" : "none"
     response = @calendar_client.create_event(event_for(slot), id: @id, attendees: attendees, send_updates: send_updates)
-    matches?(response) ? :confirmed : :unknown
+    return [:unknown] unless matches?(response)
+
+    [:confirmed, confirmed_etag(response)]
   rescue OAuth2::Error => e
     warn "[SchedulingBookingEvent] 予定の登録失敗: #{e.class}"
     response = e.response
-    return :rejected if response.respond_to?(:status) && DEFINITE_GOOGLE_REJECTIONS.include?(response.status)
+    return [:rejected] if response.respond_to?(:status) && DEFINITE_GOOGLE_REJECTIONS.include?(response.status)
 
-    :unknown
+    [:unknown]
   rescue StandardError => e
     warn "[SchedulingBookingEvent] 予定の登録失敗: #{e.class}"
-    :unknown
+    [:unknown]
   end
 
-  def registered? = state == :confirmed
+  def state = state_with_etag.first
 
-  def state
+  def state_with_etag
     event = @calendar_client.get_event(@id)
-    return :missing if event.nil? || (event.is_a?(Hash) && event["id"] == @id && event["status"] == "cancelled")
+    return [:missing] if event.nil? || (event.is_a?(Hash) && event["id"] == @id && event["status"] == "cancelled")
+    return [:unknown] unless matches?(event)
 
-    matches?(event) ? :confirmed : :unknown
+    [:confirmed, confirmed_etag(event)]
   rescue StandardError => e
     warn "[SchedulingBookingEvent] 予約結果の照会失敗: #{e.class}"
-    :unknown
+    [:unknown]
   end
 
   private
@@ -52,13 +55,20 @@ class SchedulingBookingEvent
     [@ticket["scheduling_admin_email"], *@ticket.fetch("attendees")].compact.reject(&:empty?).uniq(&:downcase)
   end
 
+  def confirmed_etag(event)
+    return unless @ticket.dig("scheduling_intent", "conversation_id")
+    return unless GoogleSchedulingEvents.single_organized_at?(event, @id, expected_period)
+
+    GoogleSchedulingEvents.strong_etag(event["etag"])
+  end
+
   def matches?(event)
     return false unless event.is_a?(Hash) && event["id"] == @id && event["status"] != "cancelled"
 
-    actual = GoogleSchedulingEvents.period(event)
-    expected = @ticket.values_at("slot_start", "slot_end").map { |value| Time.iso8601(value) }
-    actual == expected
+    GoogleSchedulingEvents.period(event) == expected_period
   rescue GoogleSchedulingEvents::Incomplete
     false
   end
+
+  def expected_period = @ticket.values_at("slot_start", "slot_end").map { |value| Time.iso8601(value) }
 end

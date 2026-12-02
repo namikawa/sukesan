@@ -102,7 +102,73 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
     outcome("unknown")
   end
 
+  # 受付の可否は保存済みの元予約だけで判定する。未確認の予約は再照会しない。
+  def booking_change_intake(record, original: booking_change_original_for(record))
+    return outcome("unavailable") unless original && original["status"] == "used" && same_connection?(original)
+
+    expires_at = booking_change_expires_at(original)
+    now >= expires_at ? outcome("expired") : outcome("eligible", "expires_at" => expires_at.iso8601)
+  rescue NotFound, StorageUnavailable, KeyError, ArgumentError, TypeError
+    outcome("unavailable")
+  end
+
+  def booking_change_original_for(record)
+    booking = record["booking"]
+    return unless record["status"] == "completed" && booking.is_a?(Hash) && booking["status"] == "confirmed"
+
+    original = booking_change_request(booking["request_id"]) || retained_booking_change(record)
+    original if booking_change_matches?(original, record)
+  end
+
   private
+
+  def booking_change_request(request_id)
+    ticket = find_request(request_id, include_expired: true)
+    booking_change_original(ticket)
+  rescue NotFound
+    nil
+  end
+
+  def retained_booking_change(record)
+    booking = record.fetch("booking")
+    TicketStore.booking_change_tickets.find do |ticket|
+      ticket["scheduling_key_id"] == @key_id &&
+        ticket.dig("booking_change", "conversation_id") == record["id"] &&
+        ticket.dig("booking_change", "request_id") == booking["request_id"]
+    end
+  rescue StandardError => e
+    warn "[SchedulingBookingService] 予約変更の読み込み失敗: #{e.class}"
+    raise StorageUnavailable, cause: nil
+  end
+
+  def booking_change_original(ticket)
+    return ticket unless ticket["status"] == LINKED
+    return if ticket["scheduling_link_outside_search"] == true
+
+    original = linked_original(ticket, include_expired: true)
+    original if original && original_slot_in_search?(original, ticket)
+  rescue NoMethodError
+    # 保存済みの合意を読み取れなければ、紐付けた元予約を確かめられない。
+    nil
+  end
+
+  def booking_change_matches?(ticket, record)
+    return false unless ticket && (ticket["status"] == "used" || ticket["booking_change"])
+
+    intent = ticket["scheduling_intent"]
+    return false unless intent.is_a?(Hash) && intent["conversation_id"] == record.fetch("id")
+
+    booking = record.fetch("booking")
+    booking["booking_id"] == self.class.short_id(ticket.fetch("token")) &&
+      booking.values_at("starts_at", "ends_at") == initial_slot(ticket)
+  end
+
+  def booking_change_expires_at(ticket)
+    starts_at, ends_at = ticket.fetch_values("slot_start", "slot_end").map { |value| Time.iso8601(value) }
+    raise ArgumentError unless starts_at < ends_at
+
+    [starts_at, TicketStatus.scheduling_result_expires_at(ticket.fetch("attempted_at"))].min
+  end
 
   def new_request_id(stored:)
     uuid = SecureRandom.uuid
@@ -324,7 +390,7 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
 
   def original_slot_in_search?(original, ticket)
     first, last = search_dates(ticket)
-    starts_at, ends_at = original.values_at("slot_start", "slot_end").map { |value| Time.iso8601(value.to_s) }
+    starts_at, ends_at = initial_slot(original).map { |value| Time.iso8601(value.to_s) }
     raise ArgumentError unless starts_at < ends_at
 
     return false unless local_day_start(first) <= starts_at && ends_at <= local_day_start(last + 1)
@@ -333,6 +399,11 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
     windows.nil? || SchedulingTimeWindows.cover?(windows, starts_at, ends_at)
   rescue ArgumentError, KeyError
     raise StorageUnavailable, cause: nil
+  end
+
+  def initial_slot(ticket)
+    initial = ticket["scheduling_initial_slot"]
+    initial ? initial.values_at("starts_at", "ends_at") : ticket.values_at("slot_start", "slot_end")
   end
 
   def local_day_start(date) = Time.local(date.year, date.month, date.day)
@@ -438,12 +509,12 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
   end
 
   def register_pending(pending, slot)
-    registration = SchedulingBookingEvent.new(@calendar_client, pending).register(slot)
+    registration, etag = SchedulingBookingEvent.new(@calendar_client, pending).register(slot)
     if registration == :rejected
       return reject(pending, pending["scheduling_intent"], "upstream_rejected", pending["scheduling_unsearched_period"])
     end
 
-    confirmed = registration == :confirmed ? confirm(pending) : reconcile(pending)
+    confirmed = registration == :confirmed ? confirm(pending, etag:) : reconcile(pending)
     return outcome("unknown") unless confirmed
 
     yield confirmed if block_given?
@@ -464,14 +535,14 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
 
   def reconcile(ticket)
     return unless same_connection?(ticket) && calendar_client
-    return unless SchedulingBookingEvent.new(@calendar_client, ticket).registered?
 
-    confirm(ticket)
+    registration, etag = SchedulingBookingEvent.new(@calendar_client, ticket).state_with_etag
+    confirm(ticket, etag:) if registration == :confirmed
   end
 
-  def confirm(ticket)
+  def confirm(ticket, etag: nil)
     remember_pending_attempt(ticket)
-    confirmed = save_confirmation(ticket) || read_confirmed_attempt(ticket)
+    confirmed = save_confirmation(ticket, etag) || read_confirmed_attempt(ticket)
     return unless confirmed
 
     @on_confirmation&.call(self.class.short_id(ticket.fetch("token")))
@@ -479,8 +550,9 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
     confirmed
   end
 
-  def save_confirmation(ticket)
-    transition(ticket, "used")
+  def save_confirmation(ticket, etag)
+    attrs = etag ? { "scheduling_event_etag" => etag } : {}
+    transition(ticket, "used", attrs)
   rescue StorageUnavailable
     nil
   end
@@ -508,6 +580,10 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
   end
 
   def saved_booking_outcome(ticket, check_calendar:)
+    if TicketStatus.change_protected?(ticket) && ticket.dig("booking_change", "status") == "unknown"
+      return outcome("unknown")
+    end
+
     if ticket["status"] == "cancelled"
       return booking_outcome("cancelled", ticket).merge("google_deleted" => ticket["google_deleted"] == true)
     end
@@ -528,12 +604,18 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
   def linked_result(ticket, check_calendar: false)
     return outside_search_conflict if ticket["scheduling_link_outside_search"] == true
 
-    original = read_ticket(ticket.fetch("scheduling_linked_token"))
-    return outcome("unknown") unless valid_original?(original, ticket, ticket.fetch("scheduling_intent"))
-    return outcome("unknown") unless original["attempted_at"] == ticket["attempted_at"]
+    original = linked_original(ticket)
+    return outcome("unknown") unless original
     return outside_search_conflict unless original_slot_in_search?(original, ticket)
 
     result_for(original, check_calendar:)
+  end
+
+  def linked_original(ticket, **)
+    original = read_ticket(ticket.fetch("scheduling_linked_token"), **)
+    return unless valid_original?(original, ticket, ticket.fetch("scheduling_intent"))
+
+    original if original["attempted_at"] == ticket["attempted_at"]
   end
 
   def outside_search_conflict = outcome("conflict", "reason" => "original_outside_search")

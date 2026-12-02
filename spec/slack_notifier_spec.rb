@@ -5,6 +5,15 @@ RSpec.describe SlackNotifier do
 
   after { described_class.configure(nil) } # テスト既定（no-op）へ戻す
 
+  it "変更結果の連絡ではSlackが受け付けたかを区別し、自動再送しない" do
+    described_class.configure(webhook)
+    stub = stub_request(:post, webhook).to_return({ status: 200, body: "ok" }, { status: 400 },
+                                                  { status: 503 }, { status: 200, body: "" }).then.to_timeout
+    results = Array.new(5) { described_class.deliver("日程が変更されました") }
+    expect(results).to eq(%i[sent rejected unknown unknown unknown])
+    expect(stub).to have_been_requested.times(5)
+  end
+
   it "configure 済みなら text を含む JSON を webhook へ POST する" do
     stub = stub_request(:post, webhook)
            .with(headers: { "Content-Type" => "application/json" },

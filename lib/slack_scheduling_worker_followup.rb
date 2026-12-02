@@ -187,7 +187,14 @@ class SlackSchedulingWorker
     end
 
     def followup_detail_snapshot(state, record, fields)
-      snapshot(state).compact.merge(record.slice("title", "peer")).merge(fields)
+      detail = snapshot(state, include_booking_change: completed_thread_matches?(state, record))
+      detail.compact.merge(record.slice("title", "peer")).merge(fields)
+    end
+
+    def completed_thread_matches?(state, record)
+      thread = state["thread_ts"]
+      record["status"] == "completed" && ascii_match?(SlackSchedulingClient::TIMESTAMP, thread) &&
+        thread == record["thread_id"]
     end
 
     def followup_fields(state, wait)

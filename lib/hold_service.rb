@@ -68,12 +68,16 @@ class HoldService # rubocop:disable Metrics/ClassLength
       return Result.new(status: :not_held) if chosen.nil?
       return Result.new(status: :calendar_mismatch) unless calendar_matches?(ticket)
 
+      return Result.new(status: :slot_taken) if protected_change_overlaps?(chosen, now)
+
       status = check_hold_event(chosen)
       return Result.new(status: status) unless status == :ok
 
       confirm_chosen(token, chosen, ticket, now: now, video_url: video_url, attendees: attendees,
                                             request_meet: request_meet, send_invites: send_invites)
     end
+  rescue PendingSchedulingSlots::Unavailable
+    Result.new(status: :api_failure)
   end
 
   # 仮押さえから 1 件を取り除く（最後の 1 件なら cancelled）。対応するイベントも削除する。
@@ -99,6 +103,13 @@ class HoldService # rubocop:disable Metrics/ClassLength
   end
 
   private
+
+  def protected_change_overlaps?(chosen, now)
+    first, last = chosen.fetch_values("slot_start", "slot_end").map { |value| Time.iso8601(value) }
+    PendingSchedulingSlots.events(connection_id: @connection_id, now:, changes_only: true).any? do |event|
+      event.starts_at < last && first < event.ends_at
+    end
+  end
 
   def connection_current?
     @connection_valid.nil? || @connection_valid.call

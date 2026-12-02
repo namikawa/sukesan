@@ -148,8 +148,31 @@ class FileTicketStore
     oldest_kept = recent_bucket_keys(now, KEEP_WEEKS).min
     Dir.glob(File.join(dir, "tickets-*.json")).each do |file|
       key = File.basename(file)[BUCKET_FILE_PATTERN, 1]
-      File.delete(file) if key && key < oldest_kept
+      next unless key && key < oldest_kept
+
+      prune_old_bucket(key, file)
     end
+  end
+
+  def prune_old_bucket(key, file)
+    bucket = read_old_bucket(key)
+    return unless bucket
+
+    retained = bucket.select { |_, ticket| TicketStatus.retain_booking_change?(ticket) }
+    if retained.empty?
+      File.delete(file)
+    elsif retained.size < bucket.size
+      write_bucket(key, retained, require_sync: true)
+    end
+  end
+
+  def read_old_bucket(key)
+    load_bucket(key, strict: true)
+  rescue UnreadableBucket
+    nil
+  rescue SystemCallError, IOError => e
+    warn "[FileTicketStore] 古い週ファイルの読み込み失敗 #{key}: #{e.class}"
+    nil
   end
 
   # 状態遷移を read-modify-write で適用する。ブロックは TicketTransitions の規約

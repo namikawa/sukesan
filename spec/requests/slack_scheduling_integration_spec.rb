@@ -356,7 +356,8 @@ RSpec.describe "Slack の DM と日程調整 API" do
   end
 
   it "金曜の候補を再起動後にも使い、月曜の勤務時間の問い合わせと選び直しから予約と確定DMを1件ずつ作る" do
-    insert = accept_booking
+    etag = '"initial-slack-version"'
+    insert = accept_booking(event_fields: { "etag" => etag, "organizer" => { "self" => true } })
     with_offered_case do |_worker, api, id, restart|
       expect(outbox.first).not_to have_key("thread_ts")
 
@@ -373,10 +374,14 @@ RSpec.describe "Slack の DM と日程調整 API" do
       worker.once
       expect(worker.status(id:)).to include("status" => "completed")
       snapshot = api.get_conversation(id:)
+      request_token = SchedulingBookingService.internal_token(snapshot.fetch("booking").fetch("request_id"))
+      expect(TicketStore.find_scheduling(request_token)).to include("status" => "used", "scheduling_event_etag" => etag)
+      expect(snapshot.to_json).not_to include("scheduling_event_etag", "initial-slack-version")
       expect(snapshot.dig("booking", "starts_at")).to eq(snapshot.dig("offer", "slots", 0, "starts_at"))
       expect(Time.iso8601(snapshot.dig("booking", "starts_at")).getlocal("+09:00").hour).to be >= 12
       expect(outbox.size).to eq(3)
       expect(outbox.last.fetch("thread_ts")).to eq(root_ts)
+      expect(outbox.last.fetch("text")).not_to include("initial-slack-version")
       expect(insert).to have_been_requested.once
     end
   end
@@ -907,6 +912,1198 @@ RSpec.describe "Slack の DM と日程調整 API" do
     end
   end
 
+  {
+    "日程変更をお願いします。" => "reschedule_requested",
+    "予約を取り消してください。" => "cancellation_requested",
+    "別の日にできますか？" => "needs_clarification"
+  }.each do |text, request_status|
+    it "再起動後に確定連絡への「#{text}」を照会しても、予約や連絡を更新しない" do
+      insert = accept_booking
+      stub_reply_pages
+      with_offered_case do |worker, api, id, restart|
+        allow(Time).to receive(:now).and_return(monday)
+        confirm_third_option(worker, api, id, reply_fraction: "000001")
+        record = api.get_conversation(id:)
+        expect(record.fetch("confirmation_message_id")).to eq(outbox.last.fetch("ts"))
+
+        allow(Time).to receive(:now).and_return(monday + 61)
+        restarted = restart.call
+        google_requests = google_calendar_request_count
+        expect(google_requests).to be_positive
+        expect(restarted.booking_change_request(id:)).to eq("id" => id, "request_status" => "none")
+        incoming << reply(text, "000001")
+        2.times do
+          expect(restarted.booking_change_request(id:)).to eq("id" => id, "request_status" => request_status)
+        end
+
+        expect(google_calendar_request_count).to eq(google_requests)
+        expect(api.get_conversation(id:)).to eq(record)
+        expect_single_confirmation(insert, post_count: 2)
+        expect(restarted.status(id:)).not_to have_key("booking_change_status")
+
+        allow(Time).to receive(:now).and_return(monday + 62)
+        2.times do
+          restarted = restart.call
+          restarted.once
+          expect(restarted.status(id:)).to include(
+            "id" => id, "status" => "completed", "notice" => nil, "booking_change_status" => request_status,
+            "booking_change" => a_hash_including("status" => "waiting_webhook", "reason" => "webhook_not_configured")
+          )
+        end
+        expect(google_calendar_request_count).to eq(google_requests)
+        expect(api.get_conversation(id:)).to eq(record)
+        expect_single_confirmation(insert, post_count: 2)
+      end
+    end
+  end
+
+  it "停止中に変更依頼と取消の追伸が届いたら、一つの要確認案件として再起動後も保持する" do
+    insert = accept_booking
+    stub_reply_pages
+    with_offered_case do |worker, api, id, restart|
+      allow(Time).to receive(:now).and_return(monday)
+      confirm_third_option(worker, api, id, reply_fraction: "000001")
+      record = api.get_conversation(id:)
+      google_requests = google_calendar_request_count
+      allow(Time).to receive(:now).and_return(monday + 61)
+      incoming << reply("日程変更をお願いします。", "000001") << reply("キャンセルしてください。", "000002")
+
+      allow(Time).to receive(:now).and_return(monday + 62)
+      restarted = restart.call
+      restarted.once
+      expect(restarted.status(id:)).to include("booking_change_status" => "needs_clarification")
+      incoming << reply("ありがとうございます。", "000003")
+      allow(Time).to receive(:now).and_return(monday + 63)
+      restart.call.once
+      expect(worker.status(id:)).to include("booking_change_status" => "needs_clarification")
+      expect(google_calendar_request_count).to eq(google_requests)
+      expect(api.get_conversation(id:)).to eq(record)
+      expect_single_confirmation(insert, post_count: 2)
+    end
+  end
+
+  context "確定した予約の自動手配" do
+    let(:events) { {} }
+    let(:owner_updates) { [] }
+    let(:webhook) { "https://hooks.slack.com/services/test/owner/booking-change" }
+    let(:event_path) { %r{\A#{Regexp.escape(events_url)}/sukesan[0-9a-f]+\b} }
+    let(:patch_request) do
+      stub_request(:patch, event_path).with(headers: { "If-Match" => '"first"' }).to_return do |request|
+        id = File.basename(request.uri.path)
+        events.fetch(id).merge!(JSON.parse(request.body), "etag" => '"second"')
+        json_result(events.fetch(id))
+      end
+    end
+    let(:cancel_request) do
+      stub_request(:delete, event_path).with(headers: { "If-Match" => '"first"' }).to_return do |request|
+        id = File.basename(request.uri.path)
+        events.fetch(id)["status"] = "cancelled"
+        { status: 204, body: "" }
+      end
+    end
+
+    before do
+      stub_request(:get, events_url).with(query: hash_including("singleEvents" => "true")).to_return do
+        json_result(items: events.values.reject { |event| event["status"] == "cancelled" })
+      end
+      stub_request(:post, webhook).to_return do |request|
+        owner_updates << JSON.parse(request.body).fetch("text")
+        { status: 200, body: "ok" }
+      end
+      stub_reply_pages
+    end
+
+    after { SlackNotifier.configure(nil) }
+
+    def with_confirmed_change_case
+      insert = accept_booking(events:, event_fields: { "etag" => '"first"', "organizer" => { "self" => true } })
+      with_offered_case do |worker, api, id, restart|
+        advance_to(0)
+        confirm_third_option(worker, api, id, reply_fraction: "000001")
+        advance_to(61)
+        SlackNotifier.configure(webhook)
+        yield worker, api, id, restart
+        expect(insert).to have_been_requested.once
+      end
+    end
+
+    def advance_to(second)
+      allow(Time).to receive(:now).and_return(monday + second)
+    end
+
+    it "履歴枠を共有する二つの案件で、期限のフォローと確定済み予約の取消連絡を一度ずつ送る" do
+      delete = cancel_request
+      with_confirmed_change_case do |worker, api, id, restart|
+        deadline = monday + 220
+        stub_thread_reply_budget(from: deadline)
+        other_id = start_case(worker, followup_at: deadline.iso8601, operation_id: "followup-monday")
+        progress(worker, other_id) { api.get_conversation(id: other_id)["status"] == "awaiting_reply" }
+        other_thread = outbox.last.fetch("ts")
+
+        advance_to(125)
+        incoming << reply("この予約を取り消してください。", "000001")
+        advance_to(126)
+        worker.once
+        expect(worker.status(id:).dig("booking_change", "status")).to eq("ready")
+
+        advance_to(220)
+        expect(worker.once).to include("retry_after" => 60, "cases" => include(
+          a_hash_including("id" => id, "error" => "slack_rate_limited")
+        ))
+        expect(worker.followup_detail(id: other_id)).to include("followup_status" => "sent")
+        expect(delete).not_to have_been_requested
+
+        advance_to(281)
+        worker = restart.call
+        expect(worker.once).to include("retry_after" => 60, "cases" => include(
+          a_hash_including("id" => other_id, "error" => "slack_rate_limited")
+        ))
+        expect(worker.status(id:).dig("booking_change", "status")).to eq("cancelled")
+        unavailable = stub_request(:get, "http://127.0.0.1:3000/api/v1/scheduling/conversations/#{other_id}")
+                      .to_return(status: 503)
+
+        advance_to(342)
+        expect(worker.once).to include("cases" => include("id" => other_id, "error" => "progress_unconfirmed"))
+        expect(worker.status(id:).dig("booking_change", "peer_delivery")).to eq("sent")
+        remove_request_stub(unavailable)
+
+        advance_to(403)
+        restart.call.once
+        expect(delete).to have_been_requested.once
+        expect(worker.waiting_cases.fetch("cases")).to contain_exactly(
+          a_hash_including("id" => other_id, "followup_status" => "sent")
+        )
+        detail = worker.followup_detail(id:)
+        expect(detail.fetch("booking_change")).to include("status" => "cancelled", "peer_delivery" => "sent")
+        expect(detail).not_to have_key("waiting_kind")
+        expect(outbox.drop(3)).to contain_exactly(
+          a_hash_including("thread_ts" => other_thread, "text" => SlackSchedulingFollowup::FOLLOWUP_TEXT),
+          a_hash_including("thread_ts" => root_ts, "text" => a_string_including("取り消し"))
+        )
+      end
+    end
+
+    def expect_booking_change_consultation(api, id, restart, booking, # rubocop:disable Metrics/AbcSize
+                                           notices: [], peer_posts: 2, slot_label: "元の日時")
+      resumed = restart.call
+      progress(resumed, id) { resumed.status(id:).dig("booking_change", "owner_delivery") == "sent" }
+      2.times { restart.call.once }
+
+      deletes = WebMock::RequestRegistry.instance.times_executed(a_request(:delete, event_path))
+      expect(deletes).to eq(0)
+      expect(api.get_conversation(id:, booking_change_intake: true).fetch("booking_change")).to include(
+        "status" => "needs_clarification", "owner_delivery" => "sent"
+      )
+      expect(api.lookup(request_id: booking.fetch("request_id"))).to include(
+        booking.slice("starts_at", "ends_at").merge("status" => "confirmed")
+      )
+      expect(events.values).to contain_exactly(
+        a_hash_including("status" => "confirmed", "start" => a_hash_including("dateTime" => booking.fetch("starts_at")),
+                         "end" => a_hash_including("dateTime" => booking.fetch("ends_at")))
+      )
+      expect(owner_updates).to contain_exactly(
+        *notices, a_string_including(slot_label, "依頼 返信の確認", "/admin/scheduling/booking-changes/#{id}")
+      )
+      expect(outbox.size).to eq(peer_posts)
+    end
+
+    def expect_automatic_cancellation_once(restart, id) # rubocop:disable Metrics/AbcSize
+      resumed = restart.call
+      progress(resumed, id) { resumed.status(id:).dig("booking_change", "peer_delivery") == "sent" }
+      2.times { restart.call.once }
+      expect(cancel_request).to have_been_requested.once
+      expect(events.values.first.fetch("status")).to eq("cancelled")
+      expect(owner_updates).to contain_exactly(a_string_including("予約を取り消しました。"))
+      expect(outbox.size).to eq(3)
+      expect(outbox.last).to include("thread_ts" => root_ts, "text" => a_string_including("予約を取り消しました。"))
+    end
+
+    def post_courtesy_before_intake(worker)
+      courtesy = reply("ありがとうございます。", "000001")
+      incoming << courtesy
+      worker.send(:write_json, "poll", { "booking_change_enabled_at" => "#{(Time.now + 1).to_i}.000000" })
+      courtesy
+    end
+
+    def stub_interrupted_reply_cursor(confirmation, expires: true)
+      reads = []
+      failures = [slack_rate_limit]
+      failures << json_result(ok: false, error: "invalid_cursor") if expires
+      stub_reply_pages do |query|
+        next unless query["oldest"] == confirmation
+
+        cursor = query["cursor"]
+        response = failures.shift if cursor == "page-15"
+        response ||= reply_page(query)
+        reads << [cursor, response]
+        response
+      end
+      reads
+    end
+
+    def expect_history_restarted_at_first_page(reads)
+      expect(JSON.parse(reads.fetch(2).last.fetch(:body))).to include("error" => "invalid_cursor")
+      expect(reads.map(&:first).first(5)).to eq([nil, "page-15", "page-15", nil, "page-15"])
+    end
+
+    def stub_booking_change_consultation_failing_once(id)
+      local_app = app
+      first_attempt = true
+      url = "http://127.0.0.1:3000/api/v1/scheduling/conversations/#{id}/booking-change"
+      consultation = stub_request(:post, url).with do |request|
+        JSON.parse(request.body).values_at("action", "request_status") == %w[observe needs_clarification]
+      end
+      consultation.to_rack(lambda do |env|
+        if first_attempt
+          first_attempt = false
+          next [503, {}, []]
+        end
+
+        local_app.call(env.merge("REMOTE_ADDR" => "127.0.0.1"))
+      end)
+      consultation
+    end
+
+    def use_legacy_booking_change_receipt(worker, id, courtesy)
+      state = worker.send(:read_case, id)
+      receipt = state.fetch("booking_change")
+      expect(receipt.fetch("reply_versions").delete(courtesy.fetch("ts"))).to be_a(String)
+      expect(receipt.delete("reply_versions_from")).to be_a(String)
+      worker.send(:write_case, id, state)
+    end
+
+    it "最初の受付で取消と取り下げを読んだ後で429になり、取り下げとカーソルが消えても元予約を維持する" do
+      cancel_request
+      with_confirmed_change_case do |worker, api, id, restart|
+        record = api.get_conversation(id:, booking_change_intake: true)
+        expect(record["booking_change"]).to be_nil
+        cancellation = reply("この予約を取り消してください。", "000001")
+        withdrawal = reply("やっぱり取り消さないでください。", "000002")
+        incoming.push(cancellation, withdrawal)
+        advance_to(62)
+        append_bot_replies
+        reads = stub_interrupted_reply_cursor(record.fetch("confirmation_message_id"))
+
+        advance_to(64)
+        expect(worker.once).to include("retry_after" => 60)
+        expect(reads.map(&:first)).to eq([nil, "page-15"])
+        expect(JSON.parse(reads.first.last.fetch(:body)).fetch("messages")).to include(cancellation, withdrawal)
+        expect(api.get_conversation(id:, booking_change_intake: true)["booking_change"]).to be_nil
+        expect(cancel_request).not_to have_been_requested
+
+        incoming.delete(withdrawal)
+        advance_to(125)
+        expect_booking_change_consultation(api, id, restart, record.fetch("booking"))
+      end
+    end
+
+    { edit: "取り下げへ編集", delete: "削除", keep: "維持" }.each do |action, description|
+      it "依頼なしの巡回で読んだ挨拶を、初回の取消投稿から受付までの間に#{description}した場合を照合する" do
+        cancel_request
+        with_confirmed_change_case do |worker, api, id, restart|
+          record = api.get_conversation(id:, booking_change_intake: true)
+          courtesy = post_courtesy_before_intake(worker)
+          observed = []
+          stub_reply_pages do |query|
+            response = reply_page(query)
+            observed.concat(JSON.parse(response.fetch(:body)).fetch("messages"))
+            response
+          end
+
+          advance_to(62)
+          worker.once
+          expect(observed).to include(courtesy)
+          expect(api.get_conversation(id:, booking_change_intake: true)["booking_change"]).to be_nil
+          advance_to(63)
+          incoming << reply("この予約を取り消してください。", "000001")
+          advance_to(64)
+          case action
+          when :edit then edit_reply(courtesy, "やっぱり取り消さないでください。", at: "#{Time.now.to_i}.000001")
+          when :delete then incoming.delete(courtesy)
+          end
+
+          advance_to(65)
+          if action == :keep
+            expect_automatic_cancellation_once(restart, id)
+          else
+            expect_booking_change_consultation(api, id, restart, record.fetch("booking"))
+          end
+        end
+      end
+
+      it "取消投稿が429待機中に届き、既読の挨拶を#{description}した場合を照合する" do
+        cancel_request
+        with_confirmed_change_case do |worker, api, id, restart|
+          record = api.get_conversation(id:, booking_change_intake: true)
+          confirmation = record.fetch("confirmation_message_id")
+          append_bot_replies(count: SlackSchedulingClient::PAGE_SIZE - 1)
+          advance_to(62)
+          courtesy = post_courtesy_before_intake(worker)
+          advance_to(64)
+          worker.once
+          expect(worker.send(:read_case, id).fetch("booking_change")).to include(
+            "status" => "none", "reply_versions" => have_key(courtesy.fetch("ts"))
+          )
+
+          pages = []
+          limited = false
+          stub_reply_pages do |query|
+            next unless query["oldest"] == confirmation
+
+            if query["cursor"] == "page-15" && !limited
+              limited = true
+              next slack_rate_limit
+            end
+
+            response = reply_page(query)
+            messages = JSON.parse(response.fetch(:body)).fetch("messages")
+            pages << [query["latest"], messages.map { |message| message.fetch("ts") }]
+            response
+          end
+
+          advance_to(65)
+          expect(worker.once).to include("retry_after" => 60)
+          first_latest, first_messages = pages.fetch(0)
+          expect(first_messages).not_to include(courtesy.fetch("ts"))
+          expect(cancel_request).not_to have_been_requested
+          expect(owner_updates).to be_empty
+          advance_to(66)
+          cancellation = reply("この予約を取り消してください。", "000001")
+          incoming << cancellation
+          advance_to(67)
+          case action
+          when :edit then edit_reply(courtesy, "やっぱり取り消さないでください。", at: "#{Time.now.to_i}.000001")
+          when :delete then incoming.delete(courtesy)
+          end
+
+          advance_to(130)
+          restart.call.once
+          latest, messages = pages.fetch(1)
+          expect(latest).to eq(first_latest)
+          expect(latest.to_r).to be < cancellation.fetch("ts").to_r
+          expect(messages).not_to include(cancellation.fetch("ts"))
+
+          advance_to(131)
+          if action == :keep
+            expect_automatic_cancellation_once(restart, id)
+          else
+            expect_booking_change_consultation(api, id, restart, record.fetch("booking"))
+          end
+        end
+      end
+    end
+
+    { true => "取得中に届いた取消は相談する", false => "挨拶の変化を読んだ後に届いた取消は実行する" }.each do |during_read, outcome|
+      it "1ページの履歴で、#{outcome}" do
+        cancel_request
+        with_confirmed_change_case do |worker, api, id, restart|
+          record = api.get_conversation(id:, booking_change_intake: true)
+          courtesy = post_courtesy_before_intake(worker)
+          advance_to(62)
+          worker.once
+          expect(worker.send(:read_case, id).fetch("booking_change")).to include(
+            "status" => "none", "reply_versions" => have_key(courtesy.fetch("ts"))
+          )
+
+          cancellation = nil
+          first_page = nil
+          stub_reply_pages do |query|
+            next if first_page || query["oldest"] != record.fetch("confirmation_message_id")
+
+            if during_read
+              advance_to(66)
+              cancellation = reply("この予約を取り消してください。", "000001")
+              incoming << cancellation
+              expect(query.fetch("latest").to_r).to be < cancellation.fetch("ts").to_r
+            end
+            advance_to(67)
+            edit_reply(courtesy, "やっぱり取り消さないでください。", at: "#{Time.now.to_i}.000001")
+            reply_page(query).tap { |response| first_page = JSON.parse(response.fetch(:body)) }
+          end
+
+          advance_to(65)
+          worker.once
+          expect(first_page).to include("has_more" => false, "messages" => include(courtesy))
+          expect(first_page.fetch("messages")).not_to include(cancellation) if during_read
+
+          advance_to(68)
+          if during_read
+            expect_booking_change_consultation(api, id, restart, record.fetch("booking"))
+          else
+            expect(owner_updates).to be_empty
+            expect(cancel_request).not_to have_been_requested
+            expect(api.get_conversation(id:, booking_change_intake: true)["booking_change"]).to be_nil
+            incoming << reply("この予約を取り消してください。", "000001")
+            advance_to(69)
+            expect_automatic_cancellation_once(restart, id)
+          end
+        end
+      end
+    end
+
+    { edit: "取り下げに編集", delete: "削除" }.each do |action, description|
+      it "Slackの時計が4秒進んでいても、取消後に既読の挨拶が#{description}されたら相談する" do
+        cancel_request
+        with_confirmed_change_case do |worker, api, id, restart|
+          record = api.get_conversation(id:, booking_change_intake: true)
+          slack_ts = -> { "#{Time.now.to_i + 4}.000001" }
+          advance_to(62)
+          courtesy = reply("ありがとうございます。", "000001").merge("ts" => slack_ts.call)
+          incoming << courtesy
+          enabled_at = "#{(monday + 67).to_i}.000000"
+          worker.send(:write_json, "poll", { "booking_change_enabled_at" => enabled_at })
+          advance_to(69)
+          worker.once
+          expect(worker.send(:read_case, id).fetch("booking_change")).to include(
+            "status" => "none", "reply_versions" => have_key(courtesy.fetch("ts"))
+          )
+
+          cancellation = nil
+          stub_reply_pages do |query|
+            next if cancellation || query["oldest"] != record.fetch("confirmation_message_id")
+
+            advance_to(76)
+            cancellation = reply("この予約を取り消してください。", "000001").merge("ts" => slack_ts.call)
+            incoming << cancellation
+            advance_to(77)
+            if action == :edit
+              edit_reply(courtesy, "やっぱり取り消さないでください。", at: slack_ts.call)
+            else
+              incoming.delete(courtesy)
+            end
+            advance_to(78)
+            response = reply_page(query)
+            expect(JSON.parse(response.fetch(:body)).fetch("messages")).not_to include(cancellation)
+            response
+          end
+
+          advance_to(75)
+          worker.once
+          expect(cancellation).to be_a(Hash)
+          advance_to(140)
+          expect_booking_change_consultation(api, id, restart, record.fetch("booking"))
+        end
+      end
+    end
+
+    { false => "有効", true => "失効" }.each do |expires, cursor_state|
+      it "既読の挨拶の編集を取得して429になった後の取消を、カーソルが#{cursor_state}でも実行する" do
+        cancel_request
+        with_confirmed_change_case do |worker, api, id, restart|
+          confirmation = api.get_conversation(id:).fetch("confirmation_message_id")
+          advance_to(62)
+          courtesy = post_courtesy_before_intake(worker)
+          advance_to(63)
+          append_bot_replies
+          advance_to(64)
+          worker.once
+          expect(worker.send(:read_case, id).fetch("booking_change")).to include(
+            "status" => "none", "reply_versions" => have_key(courtesy.fetch("ts"))
+          )
+
+          advance_to(65)
+          edit_reply(courtesy, "やっぱり取り消さないでください。", at: "#{Time.now.to_i}.000001")
+          reads = stub_interrupted_reply_cursor(confirmation, expires:)
+          advance_to(66)
+          expect(worker.once).to include("retry_after" => 60)
+          expect(reads.map(&:first)).to eq([nil, "page-15"])
+          expect(JSON.parse(reads.first.last.fetch(:body)).fetch("messages")).to include(courtesy)
+          expect(owner_updates).to be_empty
+          expect(cancel_request).not_to have_been_requested
+
+          advance_to(67)
+          cancellation = reply("この予約を取り消してください。", "000001")
+          incoming << cancellation
+          advance_to(130)
+          restart.call.once
+          expect(reads.fetch(2).first).to eq("page-15")
+          resumed = JSON.parse(reads.fetch(2).last.fetch(:body))
+          if expires
+            expect(resumed.fetch("error")).to eq("invalid_cursor")
+          else
+            expect(resumed.fetch("messages")).not_to include(cancellation)
+          end
+
+          advance_to(131)
+          expect_automatic_cancellation_once(restart, id)
+          expect_history_restarted_at_first_page(reads) if expires
+        end
+      end
+    end
+
+    it "旧形式のWebhook待ちでは、設定が有効になった後も以前の取消を自動実行せず相談する" do
+      cancel_request
+      with_confirmed_change_case do |worker, api, id, restart|
+        SlackNotifier.configure(nil)
+        courtesy = post_courtesy_before_intake(worker)
+        advance_to(63)
+        incoming << reply("この予約を取り消してください。", "000001")
+        advance_to(64)
+        worker.once
+        record = api.get_conversation(id:, booking_change_intake: true)
+        expect(record.fetch("booking_change")).to include("status" => "waiting_webhook")
+        expect(owner_updates).to be_empty
+        use_legacy_booking_change_receipt(worker, id, courtesy)
+        incoming.delete(courtesy)
+
+        SlackNotifier.configure(webhook)
+        advance_to(65)
+        expect_booking_change_consultation(api, id, restart, record.fetch("booking"))
+        expect(owner_updates.last).to include("元のDMスレッドの履歴を照合できません。")
+      end
+    end
+
+    it "旧形式の所有者承認待ちは履歴を相談し、以前の版に対する承認で取消を実行しない" do
+      cancel_request
+      insert = accept_booking(events:, event_fields: { "etag" => '"first"', "organizer" => { "self" => true } })
+      with_offered_case do |worker, api, id, restart|
+        advance_to(0)
+        incoming << reply("来週の火曜午後は空いていますか？", "000001")
+        progress(worker, id) { outbox.size == 2 && api.get_conversation(id:)["status"] == "awaiting_reply" }
+        advance_to(60)
+        incoming << reply("4番でお願いします", "000002")
+        progress(worker, id) { worker.status(id:).key?("approval") }
+        approval_path = worker.status(id:).fetch("approval").fetch("path")
+        login_admin!
+        get approval_path
+        params = last_response.body.scan(/<input type="hidden" name="([^"]+)" value="([^"]*)"/).to_h
+        post approval_path, params
+        expect(last_response).to be_redirect
+        advance_to(120)
+        progress(worker, id) { worker.status(id:)["status"] == "completed" }
+        expect(insert).to have_been_requested.once
+
+        SlackNotifier.configure(webhook)
+        advance_to(181)
+        courtesy = post_courtesy_before_intake(worker)
+        advance_to(183)
+        incoming << reply("この予約を取り消してください。", "000001")
+        advance_to(184)
+        worker.once
+        record = api.get_conversation(id:, booking_change_intake: true)
+        change = record.fetch("booking_change")
+        expect(change).to include("status" => "owner_review", "reason" => "owner_approval_required")
+        expect(owner_updates).to contain_exactly(a_string_including("委任期間外の日時", "承認が必要"))
+        approval_notice = owner_updates.first
+        use_legacy_booking_change_receipt(worker, id, courtesy)
+        advance_to(185)
+        edit_reply(courtesy, "やっぱり取り消さないでください。", at: "#{Time.now.to_i}.000001")
+
+        advance_to(186)
+        restart.call.once
+        approval = { change_id: change.fetch("id"), expected_version: change.fetch("version"),
+                     authenticity_token: csrf_token }
+        post "/admin/scheduling/booking-changes/#{id}/approve", approval
+        expect(last_response.status).to eq(409)
+        expect_booking_change_consultation(api, id, restart, record.fetch("booking"),
+                                           notices: [approval_notice], peer_posts: 3)
+        expect(owner_updates.last).to include("元のDMスレッドの履歴を照合できません。")
+      end
+    end
+
+    ["この予約を取り消してください。", "キャンセルしてください。"].each do |cancellation_text|
+      { "取り下げへ編集された" => true, "削除された" => false }.each do |update, edited|
+        { "1ページ" => 0, "複数ページ" => SlackSchedulingClient::PAGE_SIZE }.each do |pages, bot_replies|
+          it "「#{cancellation_text}」を受けた後、#{pages}の履歴にあった受付開始前の挨拶が#{update}場合は相談する" do
+            cancel_request
+            with_confirmed_change_case do |worker, api, id, restart|
+              booking = api.get_conversation(id:).fetch("booking")
+              courtesy = reply("ありがとうございます。", "000001")
+              incoming << courtesy
+              worker.send(:write_json, "poll", { "booking_change_enabled_at" => "#{(monday + 62).to_i}.000000" })
+              advance_to(63)
+              incoming << reply(cancellation_text, "000001")
+              append_bot_replies(count: bot_replies)
+              observed = []
+              stub_reply_pages do |query|
+                response = reply_page(query)
+                observed.concat(JSON.parse(response.fetch(:body)).fetch("messages"))
+                response
+              end
+
+              advance_to(64)
+              worker.once
+              expect(observed).to include(courtesy)
+              expect(worker.status(id:).dig("booking_change", "status")).to eq("ready")
+              expect(cancel_request).not_to have_been_requested
+
+              if edited
+                edit_reply(courtesy, "やっぱり取り消さないでください。", at: "#{(monday + 65).to_i}.000000")
+              else
+                incoming.delete(courtesy)
+              end
+
+              advance_to(66)
+              expect_booking_change_consultation(api, id, restart, booking)
+            end
+          end
+        end
+      end
+    end
+
+    { "読んだ取り下げが消えた" => true, "取り下げがなかった" => false }.each do |description, withdrawn|
+      it "最終照合の3ページ目が429になり、#{description}場合に再起動で処理を再開する" do
+        cancel_request
+        with_confirmed_change_case do |worker, api, id, restart|
+          incoming << reply("この予約を取り消してください。", "000001")
+          advance_to(62)
+          worker.once
+          record = api.get_conversation(id:, booking_change_intake: true)
+          expect(record.dig("booking_change", "status")).to eq("ready")
+          confirmation = record.fetch("confirmation_message_id")
+          advance_to(63)
+          append_bot_replies(count: 27)
+          final_pages = []
+          reads = 0
+          retraction = nil
+          returned_replies = []
+          stub_reply_pages do |query|
+            next unless query["latest"].nil? && query["oldest"] == confirmation
+
+            cursor = query["cursor"]
+            reads += 1 if cursor.nil?
+            next unless reads == 2
+
+            final_pages << cursor
+            if cursor.nil?
+              advance_to(65)
+              if withdrawn
+                retraction = reply("やっぱり取り消さないでください。", "000001")
+                incoming << retraction
+              end
+              advance_to(66)
+              append_bot_replies(count: withdrawn ? 1 : 2)
+            end
+            next slack_rate_limit if cursor == "page-30"
+
+            response = reply_page(query)
+            returned_replies = JSON.parse(response.fetch(:body)).fetch("messages") if cursor == "page-15"
+            response
+          end
+
+          advance_to(64)
+          expect(restart.call.once).to include("retry_after" => 60)
+          expect(final_pages).to eq([nil, "page-15", "page-30"])
+          expect(cancel_request).not_to have_been_requested
+          expect(owner_updates).to be_empty
+          advance_to(127)
+
+          if withdrawn
+            expect(returned_replies).to include(retraction)
+            incoming.delete(retraction)
+            expect_booking_change_consultation(api, id, restart, record.fetch("booking"))
+          else
+            resumed = restart.call
+            progress(resumed, id) { resumed.status(id:).dig("booking_change", "status") == "cancelled" }
+            2.times { restart.call.once }
+            expect(cancel_request).to have_been_requested.once
+          end
+        end
+      end
+    end
+
+    {
+      withdrawal: "既読の取り下げが消える",
+      deleted: "既読の挨拶が消える",
+      unchanged: "既読の挨拶が残る"
+    }.each do |scenario, description|
+      it "429後のカーソル失効で、#{description}場合に再起動後の処理を判断する" do
+        cancel_request
+        with_confirmed_change_case do |worker, api, id, restart|
+          incoming << reply("この予約を取り消してください。", "000001")
+          advance_to(62)
+          worker.once
+          record = api.get_conversation(id:, booking_change_intake: true)
+          expect(record.dig("booking_change", "status")).to eq("ready")
+          confirmation = record.fetch("confirmation_message_id")
+          advance_to(63)
+          text = scenario == :withdrawal ? "やっぱり取り消さないでください。" : "ありがとうございます。"
+          message = reply(text, "000001")
+          incoming << message
+          advance_to(64)
+          append_bot_replies
+          reads = stub_interrupted_reply_cursor(confirmation)
+
+          advance_to(65)
+          expect(worker.once).to include("retry_after" => 60)
+          expect(reads.map(&:first)).to eq([nil, "page-15"])
+          expect(JSON.parse(reads.first.last.fetch(:body)).fetch("messages")).to include(message)
+          expect(cancel_request).not_to have_been_requested
+          incoming.delete(message) unless scenario == :unchanged
+
+          consultation = stub_booking_change_consultation_failing_once(id)
+
+          advance_to(126)
+          if scenario == :unchanged
+            expect_automatic_cancellation_once(restart, id)
+            expect(consultation).not_to have_been_requested
+            expect_history_restarted_at_first_page(reads)
+          else
+            resumed = restart.call
+            progress(resumed, id) do
+              WebMock::RequestRegistry.instance.times_executed(consultation.request_pattern).positive?
+            end
+            expect(consultation).to have_been_requested.once
+            expect(cancel_request).not_to have_been_requested
+            expect(owner_updates).to be_empty
+            still_pending = api.get_conversation(id:, booking_change_intake: true).fetch("booking_change")
+            expect(still_pending.fetch("status")).to eq("ready")
+            expect_history_restarted_at_first_page(reads) if scenario == :deleted
+
+            advance_to(187)
+            expect_booking_change_consultation(api, id, restart, record.fetch("booking"))
+            expect(consultation).to have_been_requested.twice
+          end
+        end
+      end
+    end
+
+    it "1ページ取得中に届いた取り下げを照合して所有者に相談する" do
+      delete = cancel_request
+      with_confirmed_change_case do |worker, _api, id, _restart|
+        incoming << reply("予約を取り消してください。", "000001")
+        advance_to(62)
+        worker.once
+        expect(worker.status(id:).dig("booking_change", "status")).to eq("ready")
+        expect(delete).not_to have_been_requested
+        advance_to(63)
+        injected = false
+        stub_reply_pages do |query|
+          if !injected && query["latest"].nil?
+            advance_to(64)
+            incoming << reply("やっぱり取り消さないでください。", "000001")
+            injected = true
+          end
+          nil
+        end
+        worker.once
+        expect(injected).to be true
+        expect(delete).not_to have_been_requested
+        expect(worker.status(id:).dig("booking_change", "status")).to eq("needs_clarification")
+      end
+    end
+
+    it "後続ページの429待機中に挨拶が取り下げへ編集されたら所有者に相談する" do
+      delete = cancel_request
+      with_confirmed_change_case do |worker, _api, id, restart|
+        incoming << reply("予約を取り消してください。", "000001")
+        gratitude = reply("ありがとうございます。", "000002")
+        incoming << gratitude
+        advance_to(62)
+        worker.once
+        expect(worker.status(id:).dig("booking_change", "status")).to eq("ready")
+        expect(delete).not_to have_been_requested
+        append_bot_replies
+        limited = false
+        stub_reply_pages do |query|
+          if !limited && query["cursor"] == "page-15"
+            limited = true
+            slack_rate_limit
+          end
+        end
+        advance_to(63)
+        expect(worker.once).to include("retry_after" => 60)
+        expect(limited).to be true
+        advance_to(124)
+        edit_reply(gratitude, "やっぱり取り消さないでください。", at: "#{(monday + 124).to_i}.000000")
+        restart.call.once
+        expect(delete).not_to have_been_requested
+        expect(worker.status(id:).dig("booking_change", "status")).to eq("needs_clarification")
+      end
+    end
+
+    { "キャンセルしてください。" => "needs_clarification",
+      "この予約を取り消してください。" => "cancelled" }.each do |later_reply, expected|
+      it "受付前の変更相談の後に「#{later_reply}」を受けたら #{expected} に進む" do
+        delete = cancel_request
+        with_confirmed_change_case do |worker, _api, id, restart|
+          incoming << reply("別の日にできますか？", "000001")
+          poll_state = { "booking_change_enabled_at" => "#{(monday + 62).to_i}.000000" }
+          worker.send(:write_json, "poll", poll_state)
+          advance_to(63)
+          incoming << reply(later_reply, "000001")
+          advance_to(64)
+          restarted = restart.call
+          progress(restarted, id) { restarted.status(id:).dig("booking_change", "status") == expected }
+          if expected == "cancelled"
+            expect(delete).to have_been_requested.once
+          else
+            expect(delete).not_to have_been_requested
+          end
+        end
+      end
+    end
+
+    it "受付開始後の既読の挨拶が日程変更依頼に編集され、その後に対象を省いた取消が届いたら相談する" do
+      cancel_request
+      with_confirmed_change_case do |worker, api, id, restart|
+        booking = api.get_conversation(id:).fetch("booking")
+        advance_to(62)
+        courtesy = reply("ありがとうございます。", "000001")
+        incoming << courtesy
+        advance_to(64)
+        worker.once
+        expect(worker.send(:read_case, id).fetch("booking_change")).to include(
+          "status" => "none", "reply_versions" => have_key(courtesy.fetch("ts"))
+        )
+
+        advance_to(75)
+        edit_reply(courtesy, "日程変更をお願いします。", at: "#{Time.now.to_i}.000001")
+        advance_to(76)
+        incoming << reply("キャンセルしてください。", "000001")
+        advance_to(80)
+        expect_booking_change_consultation(api, id, restart, booking)
+      end
+    end
+
+    it "対象省略の取消では、再起動後に履歴の続きと受付前の返信の編集を確認して相談に回す" do
+      delete = cancel_request
+      with_confirmed_change_case do |worker, _api, id, restart|
+        gratitude = reply("ありがとうございます。", "000001")
+        incoming << gratitude
+        poll_state = { "booking_change_enabled_at" => "#{(monday + 62).to_i}.000000" }
+        worker.send(:write_json, "poll", poll_state)
+        advance_to(63)
+        incoming << reply("キャンセルしてください。", "000001")
+        advance_to(64)
+        worker.once
+        expect(worker.status(id:).dig("booking_change", "status")).to eq("ready")
+        append_bot_replies
+        limited = false
+        stub_reply_pages do |query|
+          if !limited && query["cursor"] == "page-15"
+            limited = true
+            slack_rate_limit
+          end
+        end
+
+        advance_to(65)
+        expect(worker.once).to include("retry_after" => 60)
+        advance_to(126)
+        edit_reply(gratitude, "別の日にできますか？", at: "#{(monday + 126).to_i}.000000")
+        restarted = restart.call
+        restarted.once
+        expect(restarted.status(id:).dig("booking_change", "status")).to eq("needs_clarification")
+        expect(delete).not_to have_been_requested
+      end
+    end
+
+    ["キャンセルしてください。", "この予約を取り消してください。"].each do |cancellation_text|
+      it "「#{cancellation_text}」では複数ページを読み終えた後の編集も最終履歴で確認する" do
+        delete = cancel_request
+        with_confirmed_change_case do |worker, api, id, restart|
+          incoming << reply(cancellation_text, "000001")
+          gratitude = reply("ありがとうございます。", "000002")
+          incoming << gratitude
+          advance_to(62)
+          worker.once
+          record = api.get_conversation(id:, booking_change_intake: true)
+          expect(record.fetch("booking_change")).to include(
+            "status" => "ready", "processed_through" => gratitude.fetch("ts")
+          )
+          append_bot_replies
+          confirmation = record.fetch("confirmation_message_id")
+          edited_returned = false
+          cursors = []
+
+          stub_reply_pages do |query|
+            if query["latest"].nil? && query["oldest"] == confirmation
+              cursors << query["cursor"]
+              if cursors == [nil, "page-15", nil]
+                edit_reply(gratitude, "やっぱり取り消さないでください。", at: "#{(monday + 63).to_i}.000000")
+                response = reply_page(query)
+                edited_returned = JSON.parse(response.fetch(:body)).fetch("messages").include?(gratitude)
+                next response
+              end
+            end
+            nil
+          end
+
+          advance_to(63)
+          restarted = restart.call
+          restarted.once
+          expect(cursors).to eq([nil, "page-15", nil, "page-15"])
+          expect(edited_returned).to be true
+          expect(restarted.status(id:).dig("booking_change", "status")).to eq("needs_clarification")
+          expect(delete).not_to have_been_requested
+        end
+      end
+    end
+
+    it "前回の巡回で読んだ挨拶が削除された場合は、再起動後も違いを検出して相談する" do
+      delete = cancel_request
+      with_confirmed_change_case do |worker, api, id, restart|
+        incoming << reply("この予約を取り消してください。", "000001")
+        gratitude = reply("ありがとうございます。", "000002")
+        last_reply = reply("承知しました。", "000003")
+        incoming.push(gratitude, last_reply)
+        advance_to(62)
+        worker.once
+        accepted = api.get_conversation(id:, booking_change_intake: true).fetch("booking_change")
+        expect(accepted).to include("status" => "ready", "processed_through" => last_reply.fetch("ts"))
+        expect(accepted.fetch("evidence").map { |item| item.fetch("message_id") }).not_to include(gratitude.fetch("ts"))
+        expect(accepted).not_to have_key("reply_versions")
+        incoming.delete(gratitude)
+        advance_to(63)
+        restarted = restart.call
+        restarted.once
+        expect(restarted.status(id:).dig("booking_change", "status")).to eq("needs_clarification")
+        expect(delete).not_to have_been_requested
+      end
+    end
+
+    { false => "cancelled", true => "needs_clarification" }.each do |with_withdrawal, expected|
+      it "1分に1回の履歴取得で、429の後は最新の返信を読み #{expected} に進む" do
+        delete = cancel_request
+        with_confirmed_change_case do |worker, _api, id, restart|
+          incoming << reply("この予約を取り消してください。", "000001")
+          last_success = nil
+          queries = []
+          stub_reply_pages do |query|
+            queries << query
+            if last_success && Time.now - last_success < 60
+              slack_rate_limit
+            else
+              last_success = Time.now
+              nil
+            end
+          end
+
+          advance_to(62)
+          worker.once
+          expect(worker.status(id:).dig("booking_change", "status")).to eq("ready")
+          advance_to(123)
+          last_success = Time.now
+          expect(restart.call.once).to include("retry_after" => 60)
+          expect(worker.status(id:).dig("booking_change", "status")).to eq("ready")
+          expect(delete).not_to have_been_requested
+          incoming << reply("やっぱり取り消さないでください。", "000001") if with_withdrawal
+
+          advance_to(184)
+          restarted = restart.call
+          restarted.once
+          expect(restarted.status(id:).dig("booking_change", "status")).to eq(expected)
+          expect(queries.size).to eq(3)
+          expect(queries.first).to have_key("latest")
+          expect(queries.drop(1).map { |query| query["latest"] }).to eq([nil, nil])
+          if with_withdrawal
+            expect(delete).not_to have_been_requested
+          else
+            expect(delete).to have_been_requested.once
+          end
+        end
+      end
+    end
+
+    it "配信前にGoogleの取得が一度だけ失敗したら、復旧後に結果を伝えて次の依頼を受け付ける" do
+      patch_request
+      with_confirmed_change_case do |worker, api, id, restart|
+        incoming << reply("日程変更をお願いします。", "000001")
+        advance_to(62)
+        progress(worker, id) { outbox.last.fetch("text").include?("変更候補") }
+        advance_to(125)
+        incoming << reply("1番でお願いします。", "000001")
+        advance_to(126)
+        progress(worker, id) { worker.status(id:).dig("booking_change", "status") == "rescheduled" }
+        expect(outbox.length).to eq(3)
+
+        event_url = "#{events_url}/#{events.keys.first}"
+        reads = 0
+        stub_request(:get, event_url).to_return do
+          reads += 1
+          reads == 1 ? { status: 503 } : json_result(events.values.first)
+        end
+        advance_to(127)
+        worker.once
+        expect(worker.status(id:).fetch("booking_change")).to include(
+          "peer_delivery" => "held", "result_hold_reason" => "result_unavailable"
+        )
+        expect(reads).to eq(1)
+        expect(outbox.length).to eq(3)
+
+        advance_to(188)
+        restarted = restart.call
+        progress(restarted, id) { restarted.status(id:).dig("booking_change", "peer_delivery") == "sent" }
+        expect(reads).to eq(2)
+        result_dm = outbox.last
+        expect(result_dm.fetch("text")).to include("日程を変更しました")
+        expect(outbox.length).to eq(4)
+
+        advance_to(189)
+        incoming << reply("この予約を取り消してください。", "000001")
+        advance_to(190)
+        restarted.once
+        next_change = api.get_conversation(id:, booking_change_intake: true).fetch("booking_change")
+        expect(next_change).to include(
+          "kind" => "cancel", "status" => "ready", "confirmation_message_id" => result_dm.fetch("ts")
+        )
+        expect(patch_request).to have_been_requested.once
+      end
+    end
+
+    it "変更結果DMより前のページで読んだ追伸は、追伸とカーソルが消えても変更後の予約について相談する" do
+      patch_request
+      with_confirmed_change_case do |worker, api, id, restart|
+        original = api.get_conversation(id:).fetch("booking")
+        incoming << reply("日程変更をお願いします。", "000001")
+        advance_to(62)
+        progress(worker, id) { outbox.last.fetch("text").include?("変更候補") }
+        advance_to(125)
+        incoming << reply("1番でお願いします。", "000001")
+        advance_to(126)
+        progress(worker, id) { worker.status(id:).dig("booking_change", "status") == "rescheduled" }
+        append_bot_replies(count: SlackSchedulingClient::PAGE_SIZE - 2)
+
+        advance_to(127)
+        followup = reply("この予約を取り消してください。", "000001")
+        incoming << followup
+        advance_to(129)
+        progress(worker, id) { worker.status(id:).dig("booking_change", "peer_delivery") == "sent" }
+        result_dm = outbox.last
+        reschedule_notice = owner_updates.fetch(0)
+        record = api.get_conversation(id:, booking_change_intake: true)
+        booking = record.fetch("booking")
+        expect(booking.fetch("starts_at")).not_to eq(original.fetch("starts_at"))
+        expect(result_dm.fetch("ts")).to eq(record.fetch("confirmation_message_id"))
+        boundary = record.dig("booking_change_anchor", "processed_through")
+        expect(followup.fetch("ts").to_r).to be_between(boundary.to_r, result_dm.fetch("ts").to_r).exclusive
+
+        advance_to(200)
+        append_bot_replies(count: 2)
+        reads = stub_interrupted_reply_cursor(boundary)
+        consultation = stub_booking_change_consultation_failing_once(id)
+        advance_to(204)
+        expect(worker.once).to include("retry_after" => 60)
+        expect(reads.map(&:first)).to eq([nil, "page-15"])
+        messages = JSON.parse(reads.first.last.fetch(:body)).fetch("messages")
+        expect(messages.last).to eq(followup)
+        expect(messages).not_to include(result_dm)
+        scan = worker.send(:read_case, id).fetch("booking_change_scan")
+        observed = scan.fetch("replies").fetch(followup.fetch("ts"))
+        expect(observed.fetch("status")).to eq("needs_clarification")
+
+        incoming.delete(followup)
+        advance_to(266)
+        restart.call.once
+        expect(consultation).not_to have_been_requested
+        advance_to(327)
+        restart.call.once
+        expect_history_restarted_at_first_page(reads)
+        reread_messages = reads.drop(3).flat_map { |_, response| JSON.parse(response.fetch(:body)).fetch("messages") }
+        expect(reread_messages).to include(result_dm)
+        expect(reread_messages).not_to include(followup)
+        expect(consultation).to have_been_requested.once
+        expect(owner_updates).to eq([reschedule_notice])
+        pending = api.get_conversation(id:, booking_change_intake: true).fetch("booking_change")
+        expect(pending.fetch("status")).to eq("rescheduled")
+
+        advance_to(388)
+        expect_booking_change_consultation(api, id, restart, booking, notices: [reschedule_notice], peer_posts: 4,
+                                                                      slot_label: "直前の変更後")
+        saved = api.get_conversation(id:, booking_change_intake: true).fetch("booking_change")
+        expect(saved.fetch("evidence")).to include(observed.slice("message_id", "version"))
+        expect(consultation).to have_been_requested.twice
+        expect(patch_request).to have_been_requested.once
+      end
+    end
+
+    it "Googleが取消を拒否し元の日時が有効なら、本人と所有者へ不成立を伝える" do
+      delete = stub_request(:delete, event_path).with(headers: { "If-Match" => '"first"' }).to_return(status: 412)
+      with_confirmed_change_case do |worker, api, id, restart|
+        booking = api.get_conversation(id:).fetch("booking")
+        incoming << reply("この予約を取り消してください。", "000001")
+        advance_to(62)
+        progress(worker, id) { worker.status(id:).dig("booking_change", "status") == "rejected" }
+        advance_to(63)
+        restarted = restart.call
+        progress(restarted, id) { restarted.status(id:).dig("booking_change", "peer_delivery") == "sent" }
+        restarted.once
+        expect(owner_updates).to contain_exactly(a_string_including("成立しませんでした", "元の日時"))
+        expect(outbox.size).to eq(3)
+        result_dm = outbox.last
+        expect(result_dm.fetch("text")).to include("成立しませんでした", "10:00〜10:30")
+        expect(api.lookup(request_id: booking.fetch("request_id"))).to include(
+          "status" => "confirmed", "starts_at" => booking.fetch("starts_at"), "ends_at" => booking.fetch("ends_at")
+        )
+
+        advance_to(64)
+        incoming << reply("日程変更をお願いします。", "000001")
+        advance_to(65)
+        restarted.once
+        next_change = api.get_conversation(id:, booking_change_intake: true).fetch("booking_change")
+        expect(next_change).to include(
+          "kind" => "reschedule", "status" => "offer_ready", "confirmation_message_id" => result_dm.fetch("ts")
+        )
+        expect(next_change.fetch("original")).to eq(booking.slice("starts_at", "ends_at"))
+        expect(delete).to have_been_requested.once
+      end
+    end
+
+    it "本人の明確な取消を1回だけ条件付きで削除し、再起動後も相手と所有者に1回ずつ伝える" do
+      cancel_request
+      with_confirmed_change_case do |worker, _api, id, restart|
+        incoming << reply("予約を取り消してください。", "000001")
+        advance_to(62)
+        progress(worker, id) { worker.status(id:).dig("booking_change", "peer_delivery") == "sent" }
+        2.times { restart.call.once }
+        expect(cancel_request).to have_been_requested.once
+        expect(owner_updates).to contain_exactly(a_string_including("取り消し"))
+        expect(outbox.length).to eq(3)
+        expect(outbox.last).to include("thread_ts" => root_ts, "text" => a_string_including("取り消し"))
+        expect(restart.call.status(id:).fetch("booking_change")).to include(
+          "status" => "cancelled", "owner_delivery" => "sent", "peer_delivery" => "sent"
+        )
+      end
+    end
+
+    it "候補の選択後に同じ予定だけを移し、再起動後も元日時と変更先を相手・所有者へ届ける" do
+      patch_request
+      with_confirmed_change_case do |worker, api, id, restart|
+        original = api.get_conversation(id:).fetch("booking")
+        incoming << reply("日程変更をお願いします。", "000001")
+        advance_to(62)
+        progress(worker, id) { outbox.last.fetch("text").include?("変更候補") }
+        expect(patch_request).not_to have_been_requested
+        advance_to(125)
+        incoming << reply("1番でお願いします。", "000001")
+        advance_to(126)
+        restarted = restart.call
+        progress(restarted, id) { restarted.status(id:).dig("booking_change", "peer_delivery") == "sent" }
+        restart.call.once
+        change = restarted.status(id:).fetch("booking_change")
+        expect(change).to include("status" => "rescheduled", "peer_delivery" => "sent", "owner_delivery" => "sent")
+        expect(change.fetch("original")).to eq(original.slice("starts_at", "ends_at"))
+        expect(change.fetch("destination")).not_to eq(change.fetch("original"))
+        expect(events.values.fetch(0).fetch("start").fetch("dateTime")).to eq(change.dig("destination", "starts_at"))
+        expect(patch_request).to have_been_requested.once
+        expect(owner_updates).to contain_exactly(a_string_including("元の日時", "変更先"))
+        expect(outbox.size).to eq(4)
+
+        # 結果を受け取った相手が、移動後の予約を同じスレッドで取り消す。
+        next_delete = stub_request(:delete, event_path).with(headers: { "If-Match" => '"second"' })
+        next_delete.to_return do |request|
+          events.fetch(File.basename(request.uri.path))["status"] = "cancelled"
+          { status: 204, body: "" }
+        end
+        advance_to(187)
+        incoming << reply("予約を取り消してください。", "000001")
+        advance_to(188)
+        progress(restarted, id) { restarted.status(id:).dig("booking_change", "status") == "cancelled" }
+        advance_to(189)
+        progress(restarted, id) { restarted.status(id:).dig("booking_change", "peer_delivery") == "sent" }
+        expect(next_delete).to have_been_requested.once
+        expect(restarted.status(id:).dig("booking_change", "original")).to eq(change.fetch("destination"))
+        expect(owner_updates.size).to eq(2)
+        expect(outbox.size).to eq(5)
+      end
+    end
+  end
+
+  def google_calendar_request_count
+    request = a_request(:any, %r{googleapis\.com/calendar/})
+    WebMock::RequestRegistry.instance.times_executed(request)
+  end
+
   def with_offered_case(followup_at: nil)
     Dir.mktmpdir("sukesan-slack-integration-") do |dir|
       api, slack = clients(dir)
@@ -922,8 +2119,8 @@ RSpec.describe "Slack の DM と日程調整 API" do
     end
   end
 
-  def start_case(worker, followup_at: nil)
-    input = { operation_id: "offer-friday", peer: "UPEER", requester_name: "先方", title: "設計相談",
+  def start_case(worker, followup_at: nil, operation_id: "offer-friday")
+    input = { operation_id:, peer: "UPEER", requester_name: "先方", title: "設計相談",
               duration_minutes: 30, start_date: "2026-12-08", end_date: "2026-12-11" }
     worker.start(**input, followup_at:).fetch("id")
   end
@@ -1024,19 +2221,18 @@ RSpec.describe "Slack の DM と日程調整 API" do
     worker
   end
 
-  def accept_booking
-    events = {}
+  def accept_booking(event_fields: {}, events: {})
     stub_event_lookup(events)
     stub_request(:post, events_url).with(query: { "sendUpdates" => "none" }).to_return do |request|
-      event = JSON.parse(request.body).merge("status" => "confirmed")
+      event = JSON.parse(request.body).merge("status" => "confirmed").merge(event_fields)
       events[event.fetch("id")] = event
       json_result(event)
     end
   end
 
-  def confirm_third_option(worker, api, id)
+  def confirm_third_option(worker, api, id, reply_fraction: "000011")
     slot = api.get_conversation(id:).dig("offer", "slots").fetch(2)
-    incoming << reply("3番でお願いします", "000011")
+    incoming << reply("3番でお願いします", reply_fraction)
     progress(worker, id) { worker.status(id:).fetch("status") == "completed" }
     expect(api.get_conversation(id:).fetch("booking")).to include(slot)
   end
@@ -1096,6 +2292,24 @@ RSpec.describe "Slack の DM と日程調整 API" do
       end
   end
 
+  def stub_thread_reply_budget(from:)
+    last_read = nil
+    stub_request(:get, "https://slack.com/api/conversations.replies")
+      .with(query: hash_including("channel" => "D123"))
+      .to_return do |request|
+        now = Time.now
+        next slack_rate_limit if last_read && now < last_read + 60
+
+        last_read = now if now >= from
+        query = URI.decode_www_form(request.uri.query).to_h
+        reply_page(query, messages: thread_reply_messages(query))
+      end
+  end
+
+  def thread_reply_messages(query)
+    reply_messages(query).select { |message| (message["thread_ts"] || message["ts"]) == query["ts"] }
+  end
+
   def reply_page(query, messages: reply_messages(query))
     offset = query.fetch("cursor", "page-0").delete_prefix("page-").to_i
     limit = Integer(query.fetch("limit"))
@@ -1149,8 +2363,8 @@ RSpec.describe "Slack の DM と日程調整 API" do
     message
   end
 
-  def append_bot_replies
-    SlackSchedulingClient::PAGE_SIZE.times do |index|
+  def append_bot_replies(count: SlackSchedulingClient::PAGE_SIZE)
+    count.times do |index|
       incoming << reply("通知", format("%06d", index + 2)).merge("user" => "UBOT", "bot_id" => "BBOT")
     end
   end

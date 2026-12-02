@@ -26,13 +26,16 @@ class FreeSlotFinder
   LUNCH_EVENT_SCAN_END = "16:00"
 
   def initialize(business_start:, business_end:, business_days: (0..6).to_a,
-                 lunch_start: "11:00", lunch_end: "14:00", lunch_minutes: 60)
+                 lunch_start: "11:00", lunch_end: "14:00", lunch_minutes: 60, step_minutes: STEP_MINUTES)
+    raise ArgumentError unless step_minutes.is_a?(Integer) && step_minutes.positive?
+
     @business_start = business_start
     @business_end = business_end
     @business_days = business_days
     @lunch_start = lunch_start
     @lunch_end = lunch_end
     @lunch_minutes = lunch_minutes.to_i
+    @step_seconds = step_minutes * 60
   end
 
   # date: Date、duration_minutes: Integer、busy_events: Array<Event>
@@ -51,14 +54,12 @@ class FreeSlotFinder
   def build_slots(date, duration, busy)
     window_start = at(date, @business_start)
     window_end = at(date, @business_end)
-    step = STEP_MINUTES * 60
-
     slots = []
     start = window_start
     while start + duration <= window_end
       finish = start + duration
       slots << Slot.new(starts_at: start, ends_at: finish, lunch: false) unless overlap?(start, finish, busy)
-      start += step
+      start += @step_seconds
     end
     slots
   end
