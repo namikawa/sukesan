@@ -10,6 +10,17 @@ RSpec.describe TicketStatus do
       .compact
   end
 
+  it "最新の通知を送信済みでも、以前の操作で受付を確認できない通知を保持する" do
+    change = { "status" => "rescheduled", "owner_delivery" => "sent", "peer_delivery" => "sent" }
+    %w[pending sending unknown rejected].each do |state|
+      old = { "state" => state }
+      notices = [old, { "state" => "sent" }]
+      ticket = { "booking_change" => change.merge("owner_notices" => notices) }
+      expect(described_class.retain_booking_change?(ticket)).to be(true)
+    end
+    expect(described_class.retain_booking_change?("booking_change" => change)).to be(false)
+  end
+
   describe ".status（未知の status は fail-closed）" do
     it "既知の終端状態はそのまま返す" do
       %w[used revoked cancelled].each do |s|

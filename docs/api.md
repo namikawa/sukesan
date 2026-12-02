@@ -243,8 +243,8 @@ active/held + 時間経過 → expired
 |---|---|
 | `GET /api/v1/tickets/:id` | すべて（`url` を含めるのは `active` かつ `write` キーのときだけ） |
 | `POST /api/v1/tickets/:id/revoke` | `active` / `held`、および仮押さえ中に期限を過ぎた `expired` |
-| `POST /api/v1/bookings/:id/cancel` | `used` かつイベント ID を保存しているもの |
-| `POST /api/v1/holds/:id/confirm` | `held` |
+| `POST /api/v1/bookings/:id/cancel` | `used` かつイベント ID を保存しており、秘書による変更・取消の結果確認のために保護されていない予約 |
+| `POST /api/v1/holds/:id/confirm` | `held` かつ選んだ候補が、秘書による変更・取消の結果確認のために保護している時間帯と重ならないこと |
 | `POST /api/v1/holds/:id/slots/delete` | `held` |
 | `POST /api/v1/holds/:id/cancel` | `held` |
 
@@ -263,6 +263,7 @@ active/held + 時間経過 → expired
 | GET | [`/api/v1/scheduling/requests/:id`](#get-apiv1schedulingrequestsid) | 日程調整専用 | 元の依頼 ID で予約結果を照会 |
 | POST | [`/api/v1/scheduling/bookings`](#post-apiv1schedulingbookings) | 日程調整専用 | 依頼者が許可した日時の中から 1 枠を予約 |
 | POST | [`/api/v1/scheduling/conversations`](scheduling-conversations.md) | 日程調整専用 | 所有者が任せた相手との調整を開始 |
+| POST | [`/api/v1/scheduling/conversations/:id/booking-change`](scheduling-conversations.md) | 日程調整専用 | 確定後の依頼・候補・同意を照合し、変更・取消と結果連絡を進める |
 | GET | [`/api/v1/scheduling/conversations/:id`](scheduling-conversations.md) | 日程調整専用 | 会話の状況と提示した候補を照会 |
 | POST | [`/api/v1/scheduling/conversations/resolve`](scheduling-conversations.md) | 日程調整専用 | 窓口から届いた返信の情報で会話を特定 |
 | POST | [`/api/v1/scheduling/conversations/followup_cases`](#post-apiv1schedulingconversationsfollowup_cases) | 日程調整専用 | 指定の Slack Bot の案件を最大 10 件まとめて照会 |
@@ -467,7 +468,7 @@ active/held + 時間経過 → expired
 | `confirmed` | Google カレンダーへの登録を確認した。`booking_id` を使い、通常の API でチケットの照会（`read` / `write`）や予約の取消（`write`）ができる |
 | `cancelled` | SUKESAN で取消済み。`google_deleted: true` は Google 側に予定がないことを記録済み。`false` は削除の確認を保存できていない状態 |
 | `rejected` | 予約を登録できなかった。`reason` に理由を返す |
-| `unknown` | 作成の成否を確認できていない、または保存済みの依頼を読み取れない。元の依頼 ID で照会する。結果が分からない場合は自動登録を止め、管理画面または元のカレンダーで確認する |
+| `unknown` | 予約の作成・確定後の変更・取消の成否を確認できていない、または保存済みの依頼を読み取れない。同じ予約を指す依頼 ID には同じ未確認状態を返す。元の依頼 ID で照会する。結果が分からない場合は自動登録を止め、管理画面または元のカレンダーで確認する |
 | `conflict` | 予約 POST で試行済みの依頼 ID に異なる内容を送った（`reason: content_mismatch`）、または元の試行の枠が今回の検索範囲に収まらない（`reason: original_outside_search`）。自動登録を止め、元の依頼 ID で結果を照会する。元の ID が分からなければ、管理画面か元の Google カレンダーで照合する |
 
 `rejected` の `reason` は `booking_disabled`（自動確定が無効）、`calendar_changed`（元の Google 連携を変更または解除済み）、`duration_not_allowed`、`attendees_not_allowed`（参加者追加が委任範囲外）、`unoffered_slot`（提示していない開始日時を指定）、`no_available_slot`（空きがない、または選定枠の開始まで 5 分未満）、`upstream_rejected`（Google が登録を拒否）、`upstream_error`（Google の認証情報や空きの取得に失敗）、`request_expired`（予約処理中に期限切れ）のいずれかです。
@@ -732,7 +733,7 @@ URL のホスト部は `APP_BASE_URL`（本番は必須。未設定の開発環�
 |---|---|---|
 | `not_found` | 404 | 該当する短縮 ID のチケットが無い |
 | `invalid_params` | 400 | ボディの形式、`notify_attendees` が真偽値でない |
-| `invalid_state` | 409 | `used` でない（未使用・仮押さえ中・既に取消済み・無効化済み）、またはイベント ID を保存していない古い予約 |
+| `invalid_state` | 409 | `used` でない（未使用・仮押さえ中・既に取消済み・無効化済み）、イベント ID を保存していない古い予約、または秘書による変更・取消の結果確認のために保護している予約 |
 | `provider_not_connected` | 503 | 作成時の連携が記録されている予約で、現在の連携が解除されているか、元の連携のトークン更新が失敗した |
 | `calendar_read_unavailable` | 503 | 取消前に元の Google 連携の情報を読み取れない。取消状態と Google の予定はそのままなので、同じ予約 ID で再試行する |
 | `cancellation_unconfirmed` | 503 | SUKESAN で取消状態を保存できたか確認できない。Google への削除と参加者への取消通知は未実行 |
@@ -807,7 +808,7 @@ URL のホスト部は `APP_BASE_URL`（本番は必須。未設定の開発環�
 | `request_meet` | boolean | | 既定 false |
 | `send_invites` | boolean | | 既定 false |
 
-`private_event` はここでは指定できません（仮押さえの作成時に指定した設定が維持されます）。決定時は仮押さえの予定が既に枠を専有しているため、空きの再検証は行いません。ただし、決定の前に選んだ候補の `[仮ブロック]` がカレンダーから削除・移動されていないかは確かめます。
+`private_event` はここでは指定できません（仮押さえの作成時に指定した設定が維持されます）。決定時は仮押さえの予定が既に枠を専有しています。選んだ候補の `[仮ブロック]` が同じ日時に残っていることと、秘書による変更・取消の結果確認のために保護している時間帯と重ならないことを確かめてから決定します。
 
 成功（200）:
 
@@ -836,8 +837,8 @@ URL のホスト部は `APP_BASE_URL`（本番は必須。未設定の開発環�
 | `not_found` | 404 | 短縮 ID が不明、または `slot_starts_at` がチケットの保存候補に無い |
 | `invalid_state` | 409 | 対象が `held` でない（未使用・決定済み・取りやめ済み・期限切れ）。決定の直前に他経路で状態が変わった場合も含む |
 | `calendar_connection_mismatch` | 409 | 仮押さえを作成した Google 連携先を確認できない。元の Google カレンダーで予定を確認する |
-| `slot_taken` | 409 | 選んだ候補の `[仮ブロック]` が見つからない、または時間帯が変わっている。チケットは `held` のまま |
-| `upstream_error` | 502 | その確認に失敗した。チケットは `held` のまま |
+| `slot_taken` | 409 | 選んだ候補の `[仮ブロック]` が見つからない、時間帯が変わっている、または保護中の時間帯と重なる。チケットは `held` のまま |
+| `upstream_error` | 502 | 選んだ候補の予定または保護中の時間帯を確認できない。チケットは `held` のまま |
 | `invalid_params` | 400 | ボディの形式、`slot_starts_at` の欠落・型不正、任意項目の不正 |
 | `provider_not_connected` | 503 | Google カレンダーが未連携 |
 | `calendar_operation_unconfirmed` | 503 | 仮押さえの作成・決定の結果を確認できない。元の Google カレンダーで予定を確認する |

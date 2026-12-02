@@ -87,11 +87,28 @@ module TicketStatus
 
   def scheduling?(ticket) = ticket["scheduling"] == true
 
+  def change_protected?(ticket) = ticket.dig("booking_change", "protected") == true
+
+  def retain_booking_change?(ticket)
+    change = ticket["booking_change"]
+    return false unless change
+    return true if change_protected?(ticket) || incomplete_owner_notices?(change)
+    return true unless %w[rescheduled cancelled unchanged rejected].include?(change["status"])
+
+    %w[peer_delivery owner_delivery].any? { |key| ![nil, "sent", "not_required"].include?(change[key]) }
+  end
+
+  def incomplete_owner_notices?(change)
+    change.fetch("owner_notices", []).any? { |notice| notice["state"] != "sent" }
+  end
+
   def calendar_unconfirmed?(ticket)
     ticket&.key?("calendar_operation_id") && ticket["calendar_operation_confirmed"] != true
   end
 
   def pending_for_availability?(ticket, now:)
+    return true if change_protected?(ticket)
+
     case ticket["status"]
     when "scheduling_pending" then now < scheduling_expires_at(ticket)
     when "used", "held" then calendar_unconfirmed?(ticket)

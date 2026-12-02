@@ -314,6 +314,58 @@ RSpec.describe "他システム向け API /api/v1/holds" do
       expect(ticket["event_id"]).to match(/\Asukesan[0-9a-f]{40}\z/)
     end
 
+    context "結果未確認のSlack予約変更がある場合" do
+      def change_slot(times)
+        starts_at, ends_at = times.map { |clock| "#{date}T#{clock}:00+09:00" }
+        { "starts_at" => starts_at, "ends_at" => ends_at }
+      end
+
+      def save_unconfirmed_change(original:, destination:)
+        token = SecureRandom.hex(32)
+        now = Time.now
+        connection = { "scheduling_connection_id" => stored_ticket.fetch("calendar_connection_id") }
+        TicketStore.create_scheduling!(token, attrs: connection, now:)
+        pending = { "status" => "scheduling_pending", "slot_start" => original.fetch("starts_at"),
+                    "slot_end" => original.fetch("ends_at") }
+        TicketStore.update_scheduling!(token, from: "scheduling_query", attrs: pending, now:)
+        TicketStore.update_scheduling!(token, from: "scheduling_pending", attrs: { "status" => "used" }, now:)
+        change = { "kind" => "reschedule", "status" => "unknown", "protected" => true,
+                   "original" => original, "destination" => destination }
+        TicketStore.update_booking_change!(token, expected: nil, attrs: { "booking_change" => change }, now:)
+      end
+
+      {
+        "元枠" => [%w[09:45 10:15], %w[10:30 11:00]],
+        "変更先" => [%w[09:30 10:00], %w[10:15 10:45]]
+      }.each do |label, (original, destination)|
+        it "#{label}に一部重なる候補は決定せず仮押さえを残す" do
+          id = create_hold!
+          hold_token = stored_ticket.fetch("token")
+          save_unconfirmed_change(original: change_slot(original), destination: change_slot(destination))
+
+          post_confirm(id)
+
+          expect(last_response.status).to eq(409)
+          expect(error_code).to eq("slot_taken")
+          expect(TicketStore.status(TicketStore.find(hold_token))).to eq("held")
+          expect(a_request(:patch, event_url)).not_to have_been_made
+          expect(a_request(:delete, event_url)).not_to have_been_made
+        end
+      end
+
+      it "元枠の終了と変更先の開始が候補枠の境界に接していれば決定できる" do
+        id = create_hold!
+        hold_token = stored_ticket.fetch("token")
+        save_unconfirmed_change(original: change_slot(%w[09:30 10:00]), destination: change_slot(%w[10:30 11:00]))
+
+        post_confirm(id)
+
+        expect(last_response.status).to eq(200)
+        expect(TicketStore.status(TicketStore.find(hold_token))).to eq("used")
+        expect(a_request(:patch, event_url)).to have_been_made.once
+      end
+    end
+
     it "再連携してから決定を依頼すると現在のカレンダーで予定を操作しない" do
       id = create_hold!
       TokenStore.save(token_hash.merge("access_token" => "another-account", "scheduling_connection_id" => "another-id"))

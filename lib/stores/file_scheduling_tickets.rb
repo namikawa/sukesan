@@ -46,7 +46,31 @@ module FileSchedulingTickets
   end
 
   def pending_availability_candidates(now:)
-    load_scheduling_buckets(recent_bucket_keys(now, FileTicketStore::KEEP_WEEKS))
+    keys = recent_bucket_keys(now, FileTicketStore::KEEP_WEEKS)
+    active = load_scheduling_buckets(keys)
+    old = booking_bucket_keys.select { |key| key < keys.min }
+    active + load_scheduling_buckets(old).select { |ticket| TicketStatus.change_protected?(ticket) }
+  end
+
+  def booking_change_tickets
+    load_scheduling_buckets(booking_bucket_keys).select { |ticket| ticket.key?("booking_change") }
+  end
+
+  def update_booking_change!(token, expected:, attrs:, now: Time.now)
+    @lock.synchronize do
+      booking_bucket_keys.each do |key|
+        bucket = load_bucket(key, strict: true)
+        ticket = bucket[token]
+        next unless ticket
+
+        updated, = TicketTransitions.update_booking_change(ticket, expected:, attrs:, now:)
+        return nil unless updated
+
+        write_bucket(key, bucket.merge(token => updated), require_sync: true)
+        return updated
+      end
+      nil
+    end
   end
 
   def tickets_for_api_id(now:, cutoff:)
@@ -56,6 +80,10 @@ module FileSchedulingTickets
   end
 
   private
+
+  def booking_bucket_keys
+    Dir.glob(File.join(dir, "tickets-*.json")).filter_map { |file| File.basename(file)[FileTicketStore::BUCKET_FILE_PATTERN, 1] }
+  end
 
   def apply_scheduling_transition(token, now:)
     apply_transition(token, now: now, weeks: FileTicketStore::KEEP_WEEKS, strict: true) do |ticket|

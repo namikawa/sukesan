@@ -9,11 +9,15 @@ module PendingSchedulingSlots
 
   module_function
 
-  def events(connection_id:, now:)
+  def events(connection_id:, now:, exclude_change_token: nil, changes_only: false)
     TicketStore.pending_for_availability(now: now).flat_map do |ticket|
-      next [] unless same_connection?(ticket, connection_id)
-
-      slots(ticket).map { |slot| busy_event(slot) }
+      if TicketStatus.change_protected?(ticket)
+        protected_events(ticket, connection_id, exclude_change_token)
+      elsif !changes_only && same_connection?(ticket, connection_id)
+        slots(ticket).map { |slot| busy_event(slot) }
+      else
+        []
+      end
     end
   rescue StandardError => e
     warn "[PendingSchedulingSlots] 未確認の予約枠の読み込み失敗: #{e.class}"
@@ -21,6 +25,31 @@ module PendingSchedulingSlots
   end
 
   def known_connection?(value) = value.is_a?(String) && !value.empty?
+
+  def protected_events(ticket, connection_id, exclude_change_token)
+    return [] if ticket.fetch("token") == exclude_change_token || different_calendar?(ticket, connection_id)
+
+    change_events(ticket.fetch("booking_change"))
+  end
+
+  def different_calendar?(ticket, connection_id)
+    return false if ticket["scheduling_connection_id"] == connection_id
+
+    original = ticket.dig("booking_change", "calendar_identity")
+    current = TokenStore.load(:google)
+    return false unless current && current["scheduling_connection_id"] == connection_id
+
+    actual = current["google_account_id"]
+    known_connection?(original) && known_connection?(actual) && original != actual
+  end
+
+  def change_events(change)
+    slots = [change.fetch("original")]
+    slots << change.fetch("destination") if change["kind"] == "reschedule"
+    slots.map do |slot|
+      busy_event("slot_start" => slot.fetch("starts_at"), "slot_end" => slot.fetch("ends_at"))
+    end
+  end
 
   def same_connection?(ticket, connection_id)
     key = TicketStatus.scheduling?(ticket) ? "scheduling_connection_id" : "calendar_connection_id"

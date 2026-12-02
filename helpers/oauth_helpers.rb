@@ -116,13 +116,13 @@ module OAuthHelpers
     end
   end
 
-  # userinfo エンドポイントから連携アカウントのメールアドレスを取得する（userinfo.email スコープが必要）。
-  # 取得に失敗した場合は nil。
-  def fetch_google_email(access_token)
+  # userinfo のアカウント ID は再連携時に同じ実カレンダーを判定するために保存する。
+  def google_account_attributes(access_token)
     response = access_token.get("https://www.googleapis.com/oauth2/v2/userinfo")
-    JSON.parse(response.body)["email"]
+    account = JSON.parse(response.body)
+    { "admin_email" => account["email"], "google_account_id" => account["id"] }.compact
   rescue StandardError
-    nil
+    {}
   end
 
   # Microsoft トークン（Outlook 同期用）も暗号化ファイルに保存し、再起動後も保持する。

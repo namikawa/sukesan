@@ -1,0 +1,22 @@
+<%== page_header(title: "Slack予約の変更・取消", logout: true) %>
+<%== flash_messages %>
+<p class="block"><a href="/admin">管理者トップに戻る</a></p>
+<% if @tickets.empty? %>
+  <p>変更・取消の依頼はありません。</p>
+<% else %>
+  <ul>
+    <% @tickets.each do |ticket| %>
+      <% change = ticket.fetch("booking_change") %>
+      <li class="box">
+        <a href="/admin/scheduling/booking-changes/<%= change.fetch("conversation_id") %>"><%= ticket["title"] %>（<%= ticket["requester"] %>）</a>
+        <span><%= BookingChangeLabels::KINDS[change["kind"]] %>・<%= BookingChangeLabels::STATUSES[change["status"]] %></span>
+        <% slot = change.fetch("original") %>
+        <% slot = change["actual_slot"] || change["destination"] || slot if change["status"] == "rescheduled" %>
+        <p><%= owner_change_time(slot.fetch("starts_at")) %>（日本時間）</p>
+        <% if (observed = change["observed_slot"]) %>
+          <p>配信前に確認した開始（日本時間） <%= owner_change_time(observed.fetch("starts_at")) %></p>
+        <% end %>
+      </li>
+    <% end %>
+  </ul>
+<% end %>

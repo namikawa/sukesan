@@ -12,13 +12,14 @@ class SlackSchedulingMcp
   LIST_UNCONFIRMED = "Slack の返信待ちを確認できませんでした。専用キーと Slack Bot の設定を確認してください。"
   UPDATE_UNCONFIRMED = "期限の更新結果を確認できませんでした。案件を再照会してください。"
   UPDATE_CONFLICT = "期限を更新できませんでした。案件を再照会してください。"
+  CHANGE_UNCONFIRMED = "Slack の確定連絡への変更・取消の希望を確認できませんでした。案件 ID とワーカーの設定を確認してください。"
 
   def initialize(worker_factory: nil)
     @worker_factory = worker_factory || SlackSchedulingWorker.method(:from_env)
   end
 
   def tools
-    [start_tool, status_tool, list_tool, update_tool]
+    [start_tool, status_tool, list_tool, update_tool, booking_change_tool]
   end
 
   private
@@ -35,9 +36,10 @@ class SlackSchedulingMcp
   end
 
   def status_tool
-    description = "受付時の案件 ID を指定し、Slack での日程調整の進行状況を照会します。" \
-                  "返信待ちや初回投稿待ちの状況を返します。承認が必要な場合は対象日時と管理画面の相対パスを返します。"
-    define_tool("get_slack_scheduling_status", SCHEMAS::STATUS_INPUT, SCHEMAS::DETAIL_OUTPUT,
+    description = "受付時の案件 ID を指定し、Slack での日程調整の進行状況（返信待ちや初回投稿待ちを含む）、" \
+                  "確定後の変更・取消、相手と所有者への連絡の状態を照会します。" \
+                  "承認が必要な場合は対象日時と管理画面の相対パスを返します。"
+    define_tool("get_slack_scheduling_status", SCHEMAS::STATUS_INPUT, SCHEMAS::STATUS_OUTPUT,
                 description:, read_only: true, handler: method(:status))
   end
 
@@ -55,10 +57,18 @@ class SlackSchedulingMcp
                 description:, read_only: false, handler: method(:update_followup))
   end
 
-  def define_tool(name, input_schema, output_schema, description:, read_only:, handler:)
+  def booking_change_tool
+    description = "受付時の案件 ID を指定し、Slack の確定連絡への相手の日程変更・取消の希望を照会します。" \
+                  "現在の予定の所在と日時は Google カレンダーで確認してください。"
+    define_tool("get_slack_booking_change_request", SCHEMAS::STATUS_INPUT, SCHEMAS::BOOKING_CHANGE_OUTPUT,
+                description:, read_only: true, open_world: true,
+                handler: method(:booking_change_request))
+  end
+
+  def define_tool(name, input_schema, output_schema, description:, read_only:, handler:, open_world: !read_only)
     MCP::Tool.define(
       name:, description:, input_schema:, output_schema:,
-      annotations: { read_only_hint: read_only, destructive_hint: false, open_world_hint: !read_only }
+      annotations: { read_only_hint: read_only, destructive_hint: false, open_world_hint: open_world }
     ) { |arguments = {}| handler.call(arguments) }
   end
 
@@ -70,9 +80,13 @@ class SlackSchedulingMcp
   end
 
   def status(arguments)
-    invoke(arguments, SCHEMAS::STATUS_INPUT, SCHEMAS::DETAIL_OUTPUT, STATUS_UNCONFIRMED) do
-      id = arguments.fetch(:id)
-      project_detail(@worker_factory.call.followup_detail(id:), id:)
+    invoke(arguments, SCHEMAS::STATUS_INPUT, SCHEMAS::STATUS_OUTPUT, STATUS_UNCONFIRMED) do
+      state = @worker_factory.call.followup_detail(**arguments)
+      detail = project_detail(state, id: arguments.fetch(:id))
+      classification = state["booking_change_status"]
+      classification = nil unless SlackSchedulingBookingChange::REQUEST_STATUSES.include?(classification)
+      operation = SlackSchedulingBookingChange.operation_snapshot(state["booking_change"], case_id: detail.fetch("id"))
+      detail.merge({ "booking_change_status" => classification, "booking_change" => operation }.compact)
     end
   end
 
@@ -86,6 +100,14 @@ class SlackSchedulingMcp
   def update_followup(arguments)
     invoke(arguments, SCHEMAS::UPDATE_INPUT, SCHEMAS::DETAIL_OUTPUT, UPDATE_UNCONFIRMED) do
       project_detail(@worker_factory.call.set_followup(**arguments), id: arguments.fetch(:id))
+    end
+  end
+
+  def booking_change_request(arguments)
+    invoke(arguments, SCHEMAS::STATUS_INPUT, SCHEMAS::BOOKING_CHANGE_OUTPUT, CHANGE_UNCONFIRMED) do
+      id = arguments.fetch(:id)
+      result = @worker_factory.call.booking_change_request(id:)
+      result.slice("id", "request_status") if result.is_a?(Hash) && result["id"] == id
     end
   end
 

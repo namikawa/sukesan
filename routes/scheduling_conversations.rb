@@ -1,8 +1,10 @@
 # frozen_string_literal: true
 
 require_relative "../helpers/scheduling_conversation_params"
+require_relative "../helpers/scheduling_booking_change_params"
+require_relative "../lib/scheduling_booking_change"
 
-helpers SchedulingConversationParams
+helpers SchedulingConversationParams, SchedulingBookingChangeParams
 helpers do
   def with_scheduling_conversation
     yield
@@ -31,6 +33,67 @@ helpers do
     end
     audit_scheduling_conversation(record, input.fetch("action")) if applied
     SchedulingConversation.view(record).merge("applied" => applied)
+  end
+
+  def scheduling_booking_change_view(record, view)
+    connection_id = TokenStore.load(:google)&.fetch("scheduling_connection_id", nil)
+    service = SchedulingBookingService.new(key_id: @scheduling_api_key_id, settings: {}, calendar_client: nil,
+                                           connection_id:, admin_email: nil)
+    ticket = service.booking_change_original_for(record)
+    view.merge!("booking_change_intake" => service.booking_change_intake(record, original: ticket),
+                "booking_change" => nil)
+    return view unless ticket
+
+    anchor = ticket["booking_change_anchor"]
+    view.merge(
+      "initial_booking" => record["booking"], "initial_confirmation_message_id" => record["confirmation_message_id"],
+      "booking" => current_scheduling_booking(record, ticket),
+      "confirmation_message_id" => (anchor ? anchor["message_id"] : record["confirmation_message_id"]),
+      "booking_change_anchor" => anchor, "booking_change" => SchedulingBookingChange.view(ticket["booking_change"])
+    )
+  rescue SchedulingBookingService::StorageUnavailable, KeyError, ArgumentError, TypeError
+    view.merge("booking_change_intake" => { "status" => "unavailable" }, "booking_change" => nil)
+  end
+
+  def current_scheduling_booking(record, ticket)
+    booking = record.fetch("booking").merge("starts_at" => ticket["slot_start"], "ends_at" => ticket["slot_end"])
+    return booking unless ticket["status"] == "cancelled"
+
+    booking.merge("status" => "cancelled", "google_deleted" => ticket["google_deleted"] == true)
+  end
+
+  def apply_scheduling_booking_change(id, input)
+    with_scheduling_request do |service, current, calendar_provider|
+      record = SchedulingConversation.fetch(key_id: @scheduling_api_key_id, id:)
+      ticket = service.booking_change_original_for(record)
+      halt 404 unless ticket
+
+      change = scheduling_booking_change_service(record, ticket, current, calendar_provider)
+      result = change.apply(input)
+      audit_scheduling_booking_change(id, input.fetch("action"), ticket, result)
+      result
+    end
+  rescue SchedulingBookingChange::Conflict => e
+    api_error!(409, "booking_change_conflict", e.message)
+  rescue SchedulingBookingService::StorageUnavailable, SchedulingBookingChange::Unavailable
+    api_error!(503, "booking_change_unavailable", "予約変更・取消の保存状態を確認できません。")
+  end
+
+  def scheduling_booking_change_service(record, ticket, settings, calendar_provider)
+    google = TokenStore.load(:google) || {}
+    SchedulingBookingChange.new(
+      record:, ticket:, settings:, calendar_provider:, connection_id: google["scheduling_connection_id"],
+      calendar_identity: google["google_account_id"]
+    )
+  end
+
+  def audit_scheduling_booking_change(id, action, before, result)
+    prior_change = before["booking_change"] || {}
+    return unless result && (action == "observe" || result["id"] == prior_change["id"])
+    return if result["version"] == prior_change["version"]
+
+    target = "#{id} via=api:#{@api_label} action=#{action} status=#{result.fetch('status')}"
+    AuditLog.record(:scheduling_booking_change, ip: remote_addr, target:)
   end
 
   def scheduling_approval_conversation(settings, id)
@@ -87,7 +150,9 @@ end
 get "/api/v1/scheduling/conversations/:id" do
   with_scheduling_conversation do
     record = SchedulingConversation.fetch(key_id: @scheduling_api_key_id, id: params[:id])
-    api_json(SchedulingConversation.view(record))
+    view = SchedulingConversation.view(record)
+    view = scheduling_booking_change_view(record, view) if params["booking_change_intake"] == "1"
+    api_json(view)
   end
 end
 
@@ -111,6 +176,11 @@ end
 post "/api/v1/scheduling/conversations/:id/actions" do
   input = scheduling_conversation_action!(api_json_body!)
   with_scheduling_conversation { api_json(apply_scheduling_conversation_action(params[:id], input)) }
+end
+
+post "/api/v1/scheduling/conversations/:id/booking-change" do
+  input = scheduling_booking_change_action!(api_json_body!)
+  with_scheduling_conversation { api_json(apply_scheduling_booking_change(params[:id], input)) }
 end
 
 get "/admin/scheduling/conversations/:id/approval" do

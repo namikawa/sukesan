@@ -43,6 +43,7 @@ RSpec.describe SlackSchedulingMcp do
   def lookup(arguments = { id: }) = tool_call("get_slack_scheduling_status", arguments)
   def waits(arguments = {}) = tool_call("list_slack_scheduling_waits", arguments)
   def update(arguments) = tool_call("set_slack_scheduling_followup", arguments)
+  def change_request(arguments = { id: }) = tool_call("get_slack_booking_change_request", arguments)
 
   it "開始と同じ内容での再試行をワーカーに渡し、案件 ID と状態を返す" do
     receipt = { "id" => id, "status" => "active", "token" => "dummy-secret", "peer" => details[:peer] }
@@ -73,6 +74,32 @@ RSpec.describe SlackSchedulingMcp do
     expect(first.fetch("structuredContent")).to eq(state)
     expect(second.fetch("structuredContent")).to eq(state.except("notice"))
     expect([first, second].to_json).not_to include("D12345", "123.123456", "dummy-secret")
+  end
+
+  it "確定後に受け付けた依頼の分類だけを案件照会に返す" do
+    state = snapshot.merge("status" => "completed")
+    %w[reschedule_requested cancellation_requested needs_clarification].each do |classification|
+      public_state = state.merge("booking_change_status" => classification)
+      internal = public_state.merge("evidence" => "private-message")
+      expect(worker).to receive(:followup_detail).with(id:).and_return(internal)
+      expect(lookup.fetch("structuredContent")).to eq(public_state)
+    end
+    unverified = state.merge("notice" => "booking_change_unverified")
+    internal = unverified.merge("booking_change_status" => "private-message")
+    expect(worker).to receive(:followup_detail).with(id:).and_return(internal)
+    expect(lookup.fetch("structuredContent")).to eq(unverified)
+  end
+
+  it "手配結果と宛先ごとの通知状態を案件照会に返す" do
+    slot = { "starts_at" => "2027-04-10T05:00:00Z", "ends_at" => "2027-04-10T05:30:00Z" }
+    change = { "kind" => "cancel", "status" => "cancelled", "original" => slot,
+               "owner_delivery" => "sent", "owner_notice_pending_attention" => true, "peer_delivery" => "held",
+               "result_hold_reason" => "result_changed", "observed_slot" => slot }
+    state = snapshot.merge("status" => "completed", "booking_change" => change)
+    internal = change.merge("id" => "private-change", "evidence" => ["private-evidence"])
+    expect(worker).to receive(:followup_detail).with(id:).and_return(state.merge("booking_change" => internal))
+
+    expect(lookup.fetch("structuredContent")).to eq(state)
   end
 
   it "所有者の承認が必要な候補の開始・終了日時と管理画面の相対パスを照会できる" do
@@ -266,6 +293,124 @@ RSpec.describe SlackSchedulingMcp do
     end
   end
 
+  describe "実ワーカーに対する確定後の案件照会" do
+    let(:workflow) { instance_double(SlackSchedulingWorkflow) }
+    let(:worker) { SlackSchedulingWorker.new(workflow:, directory: @directory) }
+    let(:account) { "slack:T123:UBOT" }
+    let(:thread) { "1806950000.100001" }
+    let(:slot) { { "starts_at" => "2027-04-10T05:00:00Z", "ends_at" => "2027-04-10T05:30:00Z" } }
+    let(:change) { { "status" => "ready", "kind" => "cancel", "original" => slot } }
+    let(:state) do
+      snapshot.except("title").merge(
+        "status" => "completed", "account" => account, "thread_ts" => thread,
+        "booking_change" => { "status" => "cancellation_requested" }, "booking_change_operation" => change
+      )
+    end
+    let(:record) do
+      snapshot.merge("status" => "completed", "account" => account, "thread_id" => thread)
+    end
+
+    around do |example|
+      Dir.mktmpdir("sukesan-slack-mcp") do |dir|
+        @directory = File.join(dir, "state")
+        example.run
+      end
+    end
+
+    def save_case(state)
+      worker
+      File.write(File.join(@directory, "#{id}.json"), JSON.generate(state), perm: 0o600)
+    end
+
+    def allow_case(record)
+      allow(workflow).to receive(:followup_cases) do |&candidates|
+        candidates.call(account).include?(id) ? [record] : []
+      end
+    end
+
+    it "同じスレッドで双方が完了していると、予約変更の希望・元日時・操作状態を返す" do
+      save_case(state)
+      allow_case(record)
+
+      expect(lookup.fetch("structuredContent")).to include(
+        "booking_change_status" => "cancellation_requested", "booking_change" => change
+      )
+    end
+
+    it "スレッドが不一致か未記録、またはどちらかが未完了なら認可された基本情報だけを返す" do
+      mismatches = [[state, record.merge("thread_id" => "1806950030.100001")],
+                    [state, record.merge("status" => "closed")],
+                    [state.merge("status" => "active"), record],
+                    [state.except("thread_ts"), record.except("thread_id")]]
+      mismatches.each do |local, authoritative|
+        save_case(local)
+        allow_case(authoritative)
+
+        expect(lookup.fetch("structuredContent")).to eq(snapshot.merge("status" => local.fetch("status")))
+      end
+    end
+  end
+
+  describe "確定連絡への変更・取消希望の照会" do
+    it "案件 ID と定義された照会状態を返す" do
+      %w[none reschedule_requested cancellation_requested needs_clarification].each do |status|
+        projected = { "id" => id, "request_status" => status }
+        internal = projected.merge("text" => "private-message", "confirmation_message_id" => "123.123456",
+                                   "event_id" => "secret")
+        expect(worker).to receive(:booking_change_request).with(id:).and_return(internal)
+
+        result = change_request
+        expect(result.fetch("structuredContent")).to eq(projected)
+        expect(JSON.parse(result.dig("content", 0, "text"))).to eq(projected)
+        expect(result.to_json).not_to include("private-message", "123.123456", "secret")
+      end
+    end
+
+    it "空の入力、正規形式でない案件 ID、追加の引数を設定の読み込み前に拒否する" do
+      allow(worker_factory).to receive(:call).and_raise("構成を読まないはずです")
+
+      expect(change_request({}).fetch("isError")).to be true
+      [{ id: 12 }, { id: "#{id}\nprivate-id" }, { id:, message_id: "private-id" }].each do |invalid|
+        result = change_request(invalid)
+        expect(result.fetch("isError")).to be true
+        expect(result.dig("content", 0, "text")).to eq(described_class::INPUT_ERROR)
+        expect(result.to_json).not_to include("private-id")
+      end
+      expect(worker_factory).not_to have_received(:call)
+    end
+
+    it "別案件や定義外の結果を返さない" do
+      wrong_id = "conversation_#{'c' * 64}"
+      invalid = [{ "id" => wrong_id, "request_status" => "reschedule_requested" },
+                 { "id" => id, "request_status" => "dummy-secret" }, { "id" => id }, nil]
+      allow(worker).to receive(:booking_change_request).with(id:).and_return(*invalid)
+
+      invalid.length.times do
+        result = change_request
+        expect(result.fetch("isError")).to be true
+        expect(result.dig("content", 0, "text")).to eq(described_class::CHANGE_UNCONFIRMED)
+        expect(result).not_to have_key("structuredContent")
+        expect(result.to_json).not_to include(wrong_id, "dummy-secret")
+      end
+    end
+
+    it "照会中に生じた例外の内容を返さない" do
+      allow(worker).to receive(:booking_change_request).with(id:).and_raise("dummy-secret")
+      result = change_request
+      expect(result.fetch("isError")).to be true
+      expect(result.dig("content", 0, "text")).to eq(described_class::CHANGE_UNCONFIRMED)
+      expect(result.to_json).not_to include("dummy-secret")
+    end
+
+    it "Slack へのアクセスを拒否されたときは固定の案内を返す" do
+      error = SlackSchedulingClient::AccessDenied.new("private-reason")
+      allow(worker).to receive(:booking_change_request).with(id:).and_raise(error)
+      result = change_request
+      expect(result.fetch("isError")).to be true
+      expect(result.dig("content", 0, "text")).to eq(SlackSchedulingClient::ACCESS_DENIED)
+    end
+  end
+
   describe "stdio での tools/list" do
     let(:script) { File.expand_path("../bin/sukesan-mcp", __dir__) }
     let(:guard) { File.expand_path("support/protected_file_guard.rb", __dir__) }
@@ -311,11 +456,23 @@ RSpec.describe SlackSchedulingMcp do
       tools = stdio_tools(slack: "1", conversations: nil)
       expect(tools.map { |tool| tool.fetch("name") }).to eq(
         %w[search_availability book_schedule start_slack_scheduling get_slack_scheduling_status
-           list_slack_scheduling_waits set_slack_scheduling_followup]
+           list_slack_scheduling_waits set_slack_scheduling_followup get_slack_booking_change_request]
       )
-      expect(tools[-2].dig("annotations", "readOnlyHint")).to be true
-      expect(tools.last.dig("annotations", "readOnlyHint")).to be false
-      expect(tools.last.dig("inputSchema", "required")).to contain_exactly("id", "version", "followup_at")
+      _, _, _, status, list, followup, change = tools
+      expect(status.dig("annotations", "readOnlyHint")).to be true
+      expect(status.dig("outputSchema", "properties"))
+        .to include("followup_at", "booking_change_status", "booking_change")
+      expect(list.dig("annotations", "readOnlyHint")).to be true
+      expect(followup.dig("annotations", "readOnlyHint")).to be false
+      expect(followup.dig("inputSchema", "required")).to contain_exactly("id", "version", "followup_at")
+      annotations = { "readOnlyHint" => true, "destructiveHint" => false, "openWorldHint" => true }
+      expect(change.fetch("annotations")).to include(annotations)
+      expect(change.fetch("inputSchema")).to include("required" => ["id"], "additionalProperties" => false)
+      output = change.fetch("outputSchema")
+      expect(output).to include("required" => %w[id request_status], "additionalProperties" => false)
+      expect(output.dig("properties", "request_status", "enum")).to eq(
+        %w[none reschedule_requested cancellation_requested needs_clarification]
+      )
     end
 
     it "Slack のオプトインがなければ既存ツールの一覧を維持する" do
@@ -328,7 +485,7 @@ RSpec.describe SlackSchedulingMcp do
       expect(tools.map { |tool| tool.fetch("name") }).to eq(
         %w[search_availability book_schedule start_scheduling_conversation get_scheduling_conversation
            advance_scheduling_conversation start_slack_scheduling get_slack_scheduling_status
-           list_slack_scheduling_waits set_slack_scheduling_followup]
+           list_slack_scheduling_waits set_slack_scheduling_followup get_slack_booking_change_request]
       )
     end
   end

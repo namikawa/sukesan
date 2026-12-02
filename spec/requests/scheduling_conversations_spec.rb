@@ -84,9 +84,25 @@ RSpec.describe "日程調整専用 API の会話" do
     read_conversation(record)
   end
 
-  def read_conversation(record)
-    get "#{path}/#{record.fetch('id')}", {}, auth
+  def read_conversation(record, **query)
+    get "#{path}/#{record.fetch('id')}", query, auth
     body
+  end
+
+  def complete_booking
+    google_accept
+    confirmed = reply(offer, selected_position: 2)
+    confirming = action(confirmed, "begin_send", operation_id: "send-confirmation")
+    confirmation = sent.merge(send_operation_id: "send-confirmation", message_id: "confirmation")
+    action(confirming, "record_sent", operation_id: "record-confirmation", **confirmation)
+  end
+
+  def booking_change_intake(record)
+    read_conversation(record, booking_change_intake: "1").fetch("booking_change_intake")
+  end
+
+  def scheduling_ticket(request_id)
+    TicketStore.find_scheduling(SchedulingBookingService.internal_token(request_id), include_expired: true)
   end
 
   def in_timezone(zone)
@@ -168,6 +184,96 @@ RSpec.describe "日程調整専用 API の会話" do
     expect(record.fetch("title")).to eq("<script>alert(1)</script>")
     get "#{path}/#{record.fetch('id')}", {}, bearer(other_key)
     expect(last_response.status).to eq(404)
+    get "#{path}/#{record.fetch('id')}", { booking_change_intake: "1" }, bearer(other_key)
+    expect(last_response.status).to eq(404)
+    get "#{path}/#{record.fetch('id')}", { booking_change_intake: "1" }
+    expect(last_response.status).to eq(401)
+  end
+
+  it "元予約の開始まで受付可能と判定し、予約・連携・通知を更新しない" do
+    record = complete_booking
+    ticket = scheduling_ticket(record.dig("booking", "request_id"))
+    expect(ticket).not_to have_key("scheduling_event_etag")
+    SettingsStore.save("scheduling_policy" => { "auto_confirm" => false })
+    expect(GoogleCalendarClient).not_to receive(:new)
+    expect(TokenStore).not_to receive(:save)
+    expect(TicketStore).not_to receive(:update_scheduling!)
+    expect(SchedulingConversationStore).not_to receive(:update)
+    expect(AuditLog).not_to receive(:record)
+    expect(SlackNotifier).not_to receive(:notify)
+
+    expect(read_conversation(record)).to eq(record.except("applied"))
+    expect(booking_change_intake(record)).to eq("status" => "eligible", "expires_at" => morning)
+    allow(Time).to receive(:now).and_return(Time.iso8601(morning))
+    expect(booking_change_intake(record)).to eq("status" => "expired")
+  end
+
+  it "連携IDが未保存なら、元予約の受付照会でもIDを作成しない" do
+    record = complete_booking
+    TokenStore.save("access_token" => "test-only", "expires_at" => 4_102_444_800)
+    expect(TokenStore).not_to receive(:save)
+    expect(GoogleCalendarClient).not_to receive(:new)
+
+    expect(booking_change_intake(record)).to eq("status" => "unavailable")
+    expect(TokenStore.load).not_to have_key("scheduling_connection_id")
+  end
+
+  it "元チケットが未確認なら、会話に確定済みの予約結果があってもGoogleで照会しない" do
+    record = complete_booking
+    ticket = scheduling_ticket(record.dig("booking", "request_id"))
+    allow(TicketStore).to receive(:find_scheduling).and_wrap_original do |read, token, **options|
+      stored = read.call(token, **options)
+      token == ticket["token"] ? stored.merge("status" => "scheduling_pending") : stored
+    end
+    expect(GoogleCalendarClient).not_to receive(:new)
+    expect(TicketStore).not_to receive(:update_scheduling!)
+
+    expect(booking_change_intake(record)).to eq("status" => "unavailable")
+  end
+
+  it "同じ専用キーで別の完了会話に元の予約結果を置いても受け付けない" do
+    record = complete_booking
+    another = start(operation_id: "another-booking")
+    SchedulingConversationStore.update(key_id: "first", id: another.fetch("id")) do |stored|
+      stored.merge(record.slice("status", "booking", "confirmation_message_id"))
+    end
+
+    expect(booking_change_intake(another)).to eq("status" => "unavailable")
+  end
+
+  it "元の予約IDや枠を照合できなければ期限切れと判定しない" do
+    record = complete_booking
+    allow(Time).to receive(:now).and_return(Time.iso8601(morning))
+
+    [{ "booking_id" => "~00000000" }, { "ends_at" => afternoon }].each do |difference|
+      SchedulingConversationStore.update(key_id: "first", id: record.fetch("id")) do |stored|
+        stored.merge("booking" => record.fetch("booking").merge(difference))
+      end
+      expect(booking_change_intake(record)).to eq("status" => "unavailable")
+    end
+  end
+
+  context "開始が初回試行から30日より先の予約" do
+    let(:date) { future_business_day(from: Date.today + 35) }
+
+    it "同じ合意に紐付く依頼から元予約を読み、初回試行の30日後まで受け付ける" do
+      record = complete_booking
+      original = scheduling_ticket(record.dig("booking", "request_id"))
+      linked_id = issue
+      linked = scheduling_ticket(linked_id)
+      attrs = original.slice("scheduling_intent", "attempted_at").merge(
+        "status" => "scheduling_linked", "scheduling_linked_token" => original.fetch("token")
+      )
+      expect(TicketStore.update_scheduling!(linked.fetch("token"), from: "scheduling_query", attrs:)).to be(true)
+      SchedulingConversationStore.update(key_id: "first", id: record.fetch("id")) do |stored|
+        stored.merge("booking" => stored.fetch("booking").merge("request_id" => linked_id))
+      end
+
+      expires_at = TicketStatus.scheduling_result_expires_at(original.fetch("attempted_at"))
+      expect(booking_change_intake(record)).to eq("status" => "eligible", "expires_at" => expires_at.iso8601)
+      allow(Time).to receive(:now).and_return(expires_at)
+      expect(booking_change_intake(record)).to eq("status" => "expired")
+    end
   end
 
   describe "Slack 案件の一括照会" do

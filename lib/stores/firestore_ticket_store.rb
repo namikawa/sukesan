@@ -103,8 +103,19 @@ class FirestoreTicketStore # rubocop:disable Metrics/ClassLength
 
   def scheduling_queries(now: Time.now) = scheduling_records("scheduling_query", now: now)
 
+  def booking_change_tickets
+    @col.where("booking_change", "==", true).get.map { |snapshot| decode(snapshot, strict: true) }
+  end
+
+  def update_booking_change!(token, expected:, attrs:, now: Time.now)
+    apply_transition(token, strict: true) do |ticket|
+      TicketTransitions.update_booking_change(ticket, expected:, attrs:, now:)
+    end
+  end
+
   def pending_availability_candidates(now:) # rubocop:disable Lint/UnusedMethodArgument
-    @col.where("status", "in", %w[scheduling_pending unconfirmed]).get.map { |snapshot| decode(snapshot, strict: true) }
+    states = %w[scheduling_pending unconfirmed booking_change_protected]
+    @col.where("status", "in", states).get.map { |snapshot| decode(snapshot, strict: true) }
   end
 
   # 使用可能なら使用済みにして true。使えない場合は false。
@@ -170,17 +181,19 @@ class FirestoreTicketStore # rubocop:disable Metrics/ClassLength
   # 制御用の平文フィールド（クエリ・TTL 用）＋ PII を含む全体の暗号文。
   def fields(ticket)
     created = Time.iso8601(ticket["created_at"])
-    purge_at = if TicketStatus.scheduling?(ticket)
-                 TicketStatus.scheduling_expires_at(ticket)
-               else
-                 created + (PURGE_DAYS * 86_400)
-               end
-    {
+    data = {
       status: TicketStatus.calendar_unconfirmed?(ticket) ? "unconfirmed" : ticket["status"],
       created_at_ts: created,
-      purge_at: purge_at,
       enc: @cipher.encrypt(JSON.generate(ticket))
     }
+    data[:booking_change] = true if ticket["booking_change"]
+    data[:status] = "booking_change_protected" if TicketStatus.change_protected?(ticket)
+    data[:purge_at] = purge_at(ticket, created) unless TicketStatus.retain_booking_change?(ticket)
+    data
+  end
+
+  def purge_at(ticket, created)
+    TicketStatus.scheduling?(ticket) ? TicketStatus.scheduling_expires_at(ticket) : created + (PURGE_DAYS * 86_400)
   end
 
   def decode(snapshot, strict: false)

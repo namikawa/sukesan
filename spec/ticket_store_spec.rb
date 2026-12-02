@@ -146,6 +146,20 @@ RSpec.describe TicketStore do
   describe "週ファイルの掃除（発行時）" do
     def bucket_path(time) = File.join(ENV.fetch("TICKETS_DIR"), "tickets-#{time.strftime('%G-W%V')}.json")
 
+    it "読めない古い週を保持しても、当週の発行と他の古い週の整理が成功する" do
+      old = now - (FileTicketStore::KEEP_WEEKS * 7 * 86_400)
+      damaged = bucket_path(old - (7 * 86_400))
+      described_class.create(now: old)
+      File.binwrite(damaged, "corrupt-old-bucket")
+
+      token = nil
+      expect { token = described_class.create(now: now) }.to output(/読み込み失敗/).to_stderr
+
+      expect(described_class.find(token, now: now)).to include("status" => "active")
+      expect(File.binread(damaged)).to eq("corrupt-old-bucket")
+      expect(File.exist?(bucket_path(old))).to be(false)
+    end
+
     it "新しい週に発行した後で古い週の時刻で発行しても、新しい週のファイルとチケットは残る" do
       monday = Time.iso8601("2026-06-22T00:00:00+09:00")
       sunday = monday - 60 # 直前の日曜 23:59（週の変わり目で発行が重なった・時計が巻き戻った場合）

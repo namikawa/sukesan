@@ -5,11 +5,14 @@ require "time"
 require "securerandom"
 require "oauth2"
 require_relative "event"
+require_relative "google_calendar_conditional_events"
 require_relative "google_scheduling_events"
 
 # Google Calendar API (v3) を呼び出すクライアント。
 # OAuth2::AccessToken を受け取り、その認可で API を実行する。
 class GoogleCalendarClient
+  include GoogleCalendarConditionalEvents
+
   # 同じ event id が既に存在する（409）ことを呼び出し側へ伝える例外（扱いは呼び出し側が決める）。
   class Conflict < StandardError; end
 
@@ -29,19 +32,19 @@ class GoogleCalendarClient
 
   # 指定期間のイベント一覧を取得する。繰り返し予定は singleEvents で展開する。
   # 日程調整用の取得では、全ページを確認できなければ候補を返さないよう例外にする。
-  def list_events(time_min:, time_max:, for_scheduling: false)
+  def list_events(time_min:, time_max:, for_scheduling: false, exclude_original: nil)
     items = []
     page_token = nil
-    query = for_scheduling ? GoogleSchedulingEvents::QUERY : {}
+    query = for_scheduling ? GoogleSchedulingEvents.query(exclude_original:) : {}
     MAX_PAGES.times do
       body = fetch_events_page(time_min, time_max, page_token, query)
       items.concat(event_page_items(body, for_scheduling))
       page_token = body["nextPageToken"]
       break if page_token.nil? || page_token.empty?
     end
-    return GoogleSchedulingEvents.parse_items(items, page_token) if for_scheduling
+    return items.map { |item| build_event(item) } unless for_scheduling
 
-    items.map { |item| build_event(item) }
+    GoogleSchedulingEvents.parse_items(items, page_token, exclude_original:, time_min:, time_max:)
   end
 
   # Google カレンダーへイベントを作成する。

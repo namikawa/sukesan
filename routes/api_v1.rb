@@ -35,7 +35,8 @@ before "/api/*" do
   if scheduling
     conversation_path = "/api/v1/scheduling/conversations"
     conversation_write = request.path_info == conversation_path ||
-                         %r{\A#{conversation_path}/conversation_[0-9a-f]{64}/actions\z}.match?(request.path_info)
+                         %r{\A#{conversation_path}/conversation_[0-9a-f]{64}/(?:actions|booking-change)\z}
+                         .match?(request.path_info)
     if request.post? && (conversation_write || request.path_info == "/api/v1/scheduling/bookings")
       api_error!(429, "rate_limited", "書き込みが多すぎます。") unless API_WRITE_LIMITER.allow?(limit_key)
     elsif !request.get? && !(request.post? && ["/api/v1/scheduling/availability", "#{conversation_path}/resolve",

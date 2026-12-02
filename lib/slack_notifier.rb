@@ -57,13 +57,7 @@ module SlackNotifier
   end
 
   def notify(text)
-    return if @uri.nil?
-
-    escaped = text.to_s.gsub(/[&<>]/, SLACK_ESCAPES)
-    body = @mention ? "#{@mention} #{escaped}" : escaped
-    request = Net::HTTP::Post.new(@uri.request_uri, "Content-Type" => "application/json")
-    request.body = JSON.generate("text" => body)
-    http_client.request(request)
+    post(text) if configured?
     nil
   rescue StandardError => e
     # 通知はベストエフォート。失敗しても呼び出し元の処理は止めない（クラス名だけ残す。
@@ -71,6 +65,30 @@ module SlackNotifier
     warn "[SlackNotifier] 通知の送信失敗: #{e.class}"
     nil
   end
+
+  def configured? = @uri.is_a?(URI::HTTP) && !@uri.host.to_s.empty?
+
+  def deliver(text)
+    return :rejected unless configured?
+
+    response = post(text)
+    return :sent if response.code == "200" && response.body == "ok"
+    return :rejected if response.is_a?(Net::HTTPClientError)
+
+    :unknown
+  rescue StandardError => e
+    warn "[SlackNotifier] 受付結果を確認できません: #{e.class}"
+    :unknown
+  end
+
+  def post(text)
+    escaped = text.to_s.gsub(/[&<>]/, SLACK_ESCAPES)
+    body = @mention ? "#{@mention} #{escaped}" : escaped
+    request = Net::HTTP::Post.new(@uri.request_uri, "Content-Type" => "application/json")
+    request.body = JSON.generate("text" => body)
+    http_client.request(request)
+  end
+  private_class_method :post
 
   def http_client
     http = Net::HTTP.new(@uri.host, @uri.port)

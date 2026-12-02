@@ -8,6 +8,7 @@ require "tempfile"
 require_relative "scheduling_conversation_store"
 require_relative "slack_scheduling_workflow"
 require_relative "slack_scheduling_worker_followup"
+require_relative "ticket_status"
 
 class SlackSchedulingWorker # rubocop:disable Metrics/ClassLength
   include Followup
@@ -22,6 +23,7 @@ class SlackSchedulingWorker # rubocop:disable Metrics/ClassLength
   CASE_STATUSES = %w[active needs_attention completed closed].freeze
   INVALID_CASE = "Slack の日程調整案件を確認できませんでした。"
   INVALID_STORAGE = "Slack の日程調整の保存先、または保存内容を確認してください。"
+  UNVERIFIED_BOOKING_CHANGE = "確定した日程と Slack の変更・取消依頼を照合できませんでした。"
   CASE_ID = SchedulingConversationStore::ID_PATTERN
   OPERATION_ID = SchedulingConversationStore::OPERATION_ID_PATTERN
   DATE = /\A#{SchedulingAvailabilityClient::DATE_PATTERN}\z/
@@ -74,10 +76,11 @@ class SlackSchedulingWorker # rubocop:disable Metrics/ClassLength
   def once
     with_lock("poll") do
       state = poll_state
+      enabled_at = booking_change_enabled_at(state)
       remaining = (state.fetch("retry_at", 0) - Time.now.to_f).ceil
       next({ "cases" => [], "retry_after" => remaining }) if remaining.positive?
 
-      poll_cases(state["next_case_id"])
+      poll_cases(state.merge("booking_change_enabled_at" => enabled_at))
     end
   rescue SystemCallError, IOError, JSON::ParserError
     raise Error, INVALID_STORAGE, cause: nil
@@ -114,45 +117,141 @@ class SlackSchedulingWorker # rubocop:disable Metrics/ClassLength
     raise Error, "案件の照合結果を確認できませんでした。", cause: nil
   end
 
+  def booking_change_request(id:)
+    request_status = @workflow.booking_change_request(read_case(id))
+    { "id" => id, "request_status" => request_status }
+  rescue SlackSchedulingClient::RateLimited, SlackSchedulingClient::AccessDenied
+    raise
+  rescue SlackSchedulingClient::RequestError, SchedulingAvailabilityClient::RequestError, SlackSchedulingWorkflow::Error,
+         SlackSchedulingBookingChange::Unverified
+    raise Error, UNVERIFIED_BOOKING_CHANGE, cause: nil
+  rescue SystemCallError, IOError, JSON::ParserError
+    raise Error, INVALID_STORAGE, cause: nil
+  end
+
   private
 
   def poll_state
-    state = read_json("poll")
-    return {} unless state
-    return state if state.is_a?(Hash) && state["retry_at"].is_a?(Numeric) &&
-                    ascii_match?(CASE_ID, state["next_case_id"])
+    state = read_json("poll", missing: :missing)
+    return {} if state == :missing
+    return state if valid_poll_state?(state)
 
     raise Error, INVALID_STORAGE
   end
 
-  def poll_cases(next_case_id)
-    ids = ordered_case_ids(next_case_id)
+  def valid_poll_state?(state)
+    return false unless state.is_a?(Hash)
+    return false unless [nil, true, false].include?(state["booking_change_first"])
+    return false unless valid_optional_field?(state, "next_booking_change_case_id", CASE_ID)
+    return false unless valid_optional_field?(state, "booking_change_enabled_at", SlackSchedulingClient::TIMESTAMP)
+
+    valid_poll_retry?(state)
+  end
+
+  def valid_poll_retry?(state)
+    return state.key?("booking_change_enabled_at") unless state.key?("retry_at") || state.key?("next_case_id")
+
+    state["retry_at"].is_a?(Numeric) && ascii_match?(CASE_ID, state["next_case_id"])
+  end
+
+  def valid_optional_field?(state, key, pattern)
+    !state.key?(key) || ascii_match?(pattern, state[key])
+  end
+
+  def booking_change_enabled_at(state)
+    return state["booking_change_enabled_at"] if state.key?("booking_change_enabled_at")
+
+    now = Time.now
+    enabled_at = format("%<seconds>d.%<micros>06d", seconds: now.to_i, micros: now.usec)
+    write_json("poll", state.merge("booking_change_enabled_at" => enabled_at))
+    enabled_at
+  end
+
+  def poll_cases(state)
+    ids = case_ids
     results = []
+    pause = if state.delete("booking_change_first")
+              poll_booking_change_first(state, ids, results)
+            else
+              poll_active_first(state, ids, results)
+            end
+    pause || { "cases" => results }
+  end
+
+  def poll_active_first(state, ids, results)
+    completed_ids = []
+    poll_active_cases(state, ids, results, completed_ids:) ||
+      poll_one_booking_change(state, completed_ids.sort, results, defer_on_limit: true)
+  end
+
+  def poll_booking_change_first(state, ids, results)
+    # 完了案件を優先するのは一巡分。履歴取得の途中で止まっても次は通常案件から始める。
+    write_json("poll", state)
+    completed_ids = ids.select { |id| pollable_booking_change_id?(id) }
+    poll_one_booking_change(state, completed_ids, results, defer_on_limit: false) ||
+      poll_active_cases(state, ids, results, completed_ids: nil)
+  end
+
+  def pollable_booking_change_id?(id)
+    pollable_booking_change?(read_case(id))
+  rescue Error, SystemCallError, IOError, JSON::ParserError
+    false
+  end
+
+  def poll_active_cases(state, ids, results, completed_ids:)
+    ids = rotate_case_ids(ids, state["next_case_id"])
+    completed_was_first = !results.empty?
     ids.each_with_index do |id, index|
-      result = with_lock(id) { tick_case(id, from: "active") }
-      results << result if result
+      with_lock(id) { poll_active_case(id, completed_ids, results) }
     rescue SlackSchedulingClient::RateLimited => e
       following_id = ids[(index + 1) % ids.length]
-      return pause_poll(results, id, following_id, e.retry_after || POLL_SECONDS)
+      return pause_active_poll(state, results, id, following_id, e.retry_after || POLL_SECONDS, completed_was_first:)
     rescue StandardError
       results << { "id" => id, "error" => "progress_unconfirmed" }
     end
-    { "cases" => results }
+    nil
   end
 
-  def ordered_case_ids(next_case_id)
-    ids = case_ids
+  def rotate_case_ids(ids, next_case_id)
     return ids unless next_case_id
 
     ids.rotate(ids.bsearch_index { |id| id >= next_case_id } || 0)
   end
 
-  def pause_poll(results, id, following_id, retry_after)
+  def pause_active_poll(state, results, id, following_id, retry_after, completed_was_first:)
     # 巡回中に枠を使い切った場合は未処理の案件を先頭にし、先頭の案件で再び止まった場合は次に回す。
-    next_case_id = results.any? { |result| result.key?("status") } ? id : following_id
-    write_json("poll", { "next_case_id" => next_case_id, "retry_at" => Time.now.to_f + retry_after })
+    advanced = completed_was_first || results.any? { |result| result.key?("status") }
+    state["next_case_id"] = advanced ? id : following_id
+    record_poll_pause(state, results, id, retry_after, booking_change_first: !completed_was_first)
+  end
+
+  def record_poll_pause(state, results, id, retry_after, booking_change_first:)
+    next_case_id = state.fetch("next_case_id", id)
+    write_json("poll", state.merge("next_case_id" => next_case_id, "retry_at" => Time.now.to_f + retry_after,
+                                   "booking_change_first" => booking_change_first))
     results << { "id" => id, "error" => "slack_rate_limited" }
     { "cases" => results, "retry_after" => retry_after }
+  end
+
+  def poll_one_booking_change(state, ids, results, defer_on_limit:)
+    id, following_id = rotate_case_ids(ids, state["next_booking_change_case_id"])
+    return unless id
+
+    advance_booking_change_cursor(state, following_id || id)
+    result = with_lock(id) { poll_booking_change(id, enabled_at: state.fetch("booking_change_enabled_at")) }
+    results << result if result
+    nil
+  rescue SlackSchedulingClient::RateLimited => e
+    # 通常案件の後で枠を使い切っていたら、次の優先枠で同じ完了案件を扱う。
+    state["next_booking_change_case_id"] = id if defer_on_limit
+    record_poll_pause(state, results, id, e.retry_after || POLL_SECONDS, booking_change_first: defer_on_limit)
+  end
+
+  def advance_booking_change_cursor(state, next_id)
+    return if state["next_booking_change_case_id"] == next_id
+
+    state["next_booking_change_case_id"] = next_id
+    write_json("poll", state)
   end
 
   def start_with_intent(operation, signature, arguments, deadline)
@@ -225,8 +324,64 @@ class SlackSchedulingWorker # rubocop:disable Metrics/ClassLength
     saved
   end
 
-  def tick_case(id, from:)
-    checkpoint = read_case(id)
+  def poll_active_case(id, completed_ids, results)
+    state = read_case(id)
+    if state["status"] == "active"
+      results << tick_case(id, from: "active", checkpoint: state)
+    elsif completed_ids && pollable_booking_change?(state)
+      completed_ids << id
+    end
+  end
+
+  def pollable_booking_change?(state)
+    return false unless state["status"] == "completed" &&
+                        ascii_match?(SlackSchedulingClient::DM_ID, state["channel"]) &&
+                        ascii_match?(SlackSchedulingClient::TIMESTAMP, state["thread_ts"])
+
+    deadline = state["booking_change_poll_until"]
+    deadline.nil? || (deadline.is_a?(Integer) && deadline > Time.now.to_i) || unresolved_booking_change?(state)
+  end
+
+  def unresolved_booking_change?(state)
+    operation = state["booking_change_operation"]
+    return false unless operation.is_a?(Hash)
+
+    return true if SlackSchedulingBookingChange::OPERATION_STATUSES.include?(operation["status"])
+    return true if operation["owner_delivery"] == "pending" || result_delivery_unfinished?(state, operation)
+
+    confirmation = state["booking_change_result_confirmation"]
+    confirmation && confirmation != state["booking_change_applied_confirmation"]
+  end
+
+  def result_delivery_unfinished?(state, operation)
+    intent = state["booking_change_delivery"]
+    %w[pending sending].include?(operation["peer_delivery"]) ||
+      SlackSchedulingBookingChange::RETRIABLE_RESULT_HOLDS.include?(operation["result_hold_reason"]) ||
+      (intent&.fetch("kind") == "result" && %w[posting sent].include?(intent["stage"]))
+  end
+
+  def poll_booking_change(id, enabled_at:)
+    state = read_case(id)
+    return unless pollable_booking_change?(state)
+
+    unless state["booking_change_poll_until"]
+      # 元の予約試行は、完了した案件を初めて見た時点より前に行われている。
+      state = state.merge("booking_change_poll_until" => Time.now.to_i + TicketStatus::SCHEDULING_RESULT_TTL)
+      write_case(id, state)
+    end
+    updated = @workflow.poll_booking_change(state, enabled_at:) do |replacement|
+      write_case(id, replacement) if replacement != state
+      state = replacement
+    end
+    write_case(id, updated) if updated != state
+    snapshot(updated)
+  rescue SlackSchedulingClient::RateLimited
+    raise
+  rescue StandardError
+    { "id" => id, "error" => "progress_unconfirmed" }
+  end
+
+  def tick_case(id, from:, checkpoint: read_case(id))
     return unless checkpoint["status"] == from
 
     state = checkpoint.merge("status" => "active", "notice" => nil) if from == "needs_attention"
@@ -238,11 +393,24 @@ class SlackSchedulingWorker # rubocop:disable Metrics/ClassLength
     snapshot(updated)
   end
 
-  def snapshot(state)
+  def snapshot(state, include_booking_change: true)
     result = state.slice("id", "status", "notice")
     approval = pending_approval(state)
     result["approval"] = approval if approval
+    add_booking_change_status(result, state) if state["status"] == "completed" && include_booking_change
     result
+  end
+
+  def add_booking_change_status(result, state)
+    unverified = state["booking_change_unverified"] == true
+    result["notice"] ||= "booking_change_unverified" if unverified
+    operation = SlackSchedulingBookingChange.operation_snapshot(state["booking_change_operation"], case_id: state["id"])
+    result["booking_change"] = operation if operation
+
+    intake = state["booking_change"]
+    return unless intake.is_a?(Hash) && SlackSchedulingBookingChange::REQUEST_STATUSES.include?(intake["status"])
+
+    result["booking_change_status"] = unverified ? "needs_clarification" : intake["status"]
   end
 
   def pending_approval(state)
@@ -339,14 +507,14 @@ class SlackSchedulingWorker # rubocop:disable Metrics/ClassLength
     end
   end
 
-  def read_json(name)
+  def read_json(name, missing: nil)
     flags = File::RDONLY | File::NOFOLLOW | File::NONBLOCK
     File.open(File.join(@directory, "#{name}.json"), flags) do |file|
       validate_file!(file)
       JSON.parse(file.read)
     end
   rescue Errno::ENOENT
-    nil
+    missing
   end
 
   def write_json(name, data)

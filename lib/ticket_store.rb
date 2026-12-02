@@ -135,6 +135,12 @@ module TicketStore
   end
 
   def scheduling_pending(now: Time.now) = backend.scheduling_pending(now: now)
+  def booking_change_tickets = backend.booking_change_tickets
+
+  def update_booking_change!(token, expected:, attrs:, now: Time.now)
+    backend.update_booking_change!(token, expected:, attrs:, now:)
+  end
+
   def scheduling_queries(now: Time.now) = backend.scheduling_queries(now: now)
 
   def pending_for_availability(now:)

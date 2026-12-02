@@ -207,6 +207,58 @@ RSpec.shared_examples "秘書の日程調整のチケット保存" do
     expect(store.find(ordinary, now: attempted_at)).not_to have_key("holds")
   end
 
+  let(:protected_change) do
+    {
+      "id" => "operation-1", "status" => "unknown", "kind" => "reschedule", "protected" => true,
+      "calendar_identity" => "original-google-account",
+      "original" => { "starts_at" => pending_attrs.fetch("slot_start"), "ends_at" => pending_attrs.fetch("slot_end") },
+      "destination" => { "starts_at" => "2026-06-23T10:15:00+09:00", "ends_at" => "2026-06-23T10:45:00+09:00" }
+    }
+  end
+
+  def prepare_booking_change
+    create_scheduling
+    mark_pending
+    used = { "status" => "used", "scheduling_connection_id" => "original" }
+    store.update_scheduling!(token, from: "scheduling_pending", now: attempted_at, attrs: used)
+    attrs = { "booking_change" => protected_change }
+    store.update_booking_change!(token, expected: nil, attrs:, now: attempted_at)
+  end
+
+  it "解決前は新旧枠を同じ連携先で保護し、再連携したカレンダーの同一性が不明な間も保持する" do
+    prepare_booking_change
+    allow(TicketStore).to receive(:backend).and_return(store)
+    expect(store.cancel_booking!(token, now: attempted_at)).to be_falsey
+    starts = protected_change.values_at("original", "destination").map { |slot| slot.fetch("starts_at") }
+    expect(pending_starts("original")).to eq(starts)
+    [nil, "original-google-account", "different-google-account"].each do |actual|
+      allow(TokenStore).to receive(:load).with(:google).and_return(
+        { "scheduling_connection_id" => "reconnected", "google_account_id" => actual }
+      )
+      expect(pending_starts("reconnected")).to eq(actual == "different-google-account" ? [] : starts)
+      expect(pending_starts("original")).to eq(starts)
+    end
+  end
+
+  it "期限後も未解決の試行を再取得し、解決結果と宛先別の配信状態を一度に保存して保護を解除する" do
+    prepare_booking_change
+    later = attempted_at + (90 * 86_400)
+    store.create(now: later)
+    restarted = new_store
+    expect(restarted.booking_change_tickets).to contain_exactly(a_hash_including("booking_change" => protected_change))
+    allow(TicketStore).to receive(:backend).and_return(restarted)
+    expect(TicketStore.pending_for_availability(now: later).map { |ticket| ticket.fetch("token") }).to eq([token])
+    done = protected_change.merge("status" => "rescheduled", "protected" => false, "peer_delivery" => "pending",
+                                  "owner_delivery" => "pending")
+    attrs = { "booking_change" => done, "slot_start" => done.fetch("destination").fetch("starts_at") }
+    expect(restarted.update_booking_change!(token, expected: nil, attrs:, now: later)).to be_nil
+    expect(restarted.update_booking_change!(token, expected: protected_change, attrs:, now: later)).to include(attrs)
+    expect(restarted.update_booking_change!(token, expected: protected_change, attrs:, now: later)).to be_nil
+    restarted.create(now: later + 1)
+    expect(new_store.booking_change_tickets).to contain_exactly(a_hash_including(attrs))
+    expect(TicketStore.pending_for_availability(now: later)).to be_empty
+  end
+
   def pending_starts(connection_id)
     events = PendingSchedulingSlots.events(connection_id: connection_id, now: attempted_at)
     events.map { |event| event.starts_at.iso8601 }

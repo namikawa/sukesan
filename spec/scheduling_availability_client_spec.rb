@@ -54,6 +54,29 @@ RSpec.describe SchedulingAvailabilityClient do
     end
   end
 
+  it "予約変更の受付判定を明示的に要求した場合だけクエリを付ける" do
+    url = "http://127.0.0.1:3000/api/v1/scheduling/conversations/#{id}"
+    regular = stub_request(:get, url).to_return(body: '{"status":"completed"}')
+    intake = stub_request(:get, "#{url}?booking_change_intake=1")
+             .to_return(body: '{"status":"completed","booking_change_intake":{"status":"unavailable"}}')
+
+    expect(client.get_conversation(id:)).to eq("status" => "completed")
+    expect(client.get_conversation(id:, booking_change_intake: true))
+      .to include("booking_change_intake" => { "status" => "unavailable" })
+    expect(regular).to have_been_requested.once
+    expect(intake).to have_been_requested.once
+  end
+
+  it "確定後の操作を専用の認証付き経路で送る" do
+    operation = { "action" => "reconcile", "change_id" => "change_00000000-0000-4000-8000-000000000000" }
+    url = "http://127.0.0.1:3000/api/v1/scheduling/conversations/#{id}/booking-change"
+    request = stub_request(:post, url).with(body: operation, headers: { "Authorization" => "Bearer #{'f' * 64}" })
+                                      .to_return(body: '{"status":"unknown"}')
+
+    expect(client.advance_booking_change(id:, operation:)).to eq("status" => "unknown")
+    expect(request).to have_been_requested.once
+  end
+
   it "確定委任がない 409 応答の識別子を保持し、例外文には HTTP ステータスだけを含める" do
     body = { error: { code: "booking_not_delegated", message: "private details" } }.to_json
     stub_request(:post, actions_url).to_return(status: 409, body:)

@@ -5,6 +5,7 @@ require "digest"
 require "json"
 require_relative "scheduling_availability_client"
 require_relative "scheduling_time_windows"
+require_relative "slack_scheduling_booking_change_turn"
 require_relative "slack_scheduling_client"
 require_relative "slack_scheduling_delivery"
 require_relative "slack_scheduling_followup"
@@ -52,11 +53,25 @@ class SlackSchedulingWorkflow
     batches.flat_map { |batch| @api.followup_cases(account:, ids: batch) }
   end
 
+  def booking_change_request(state)
+    SlackSchedulingBookingChange::Turn.new(api: @api, slack: @slack, state:).request_status
+  end
+
+  def poll_booking_change(state, enabled_at:, &save)
+    SlackSchedulingBookingChange::Turn.new(api: @api, slack: @slack, state:, save:).run(enabled_at:)
+  end
+
   def self.account(auth)
     team, user = auth.values_at("team_id", "user_id")
     raise Error, "Slack のワークスペースと送信アカウントを確認してください。" unless TEAM_ID.match?(team) && USER_ID.match?(user)
 
     "slack:#{team}:#{user}"
+  end
+
+  def self.matching_conversation?(record, state)
+    fields = %w[id account peer start_date end_date]
+    record.is_a?(Hash) && record.slice(*fields) == state.slice(*fields) && record["version"].is_a?(Integer) &&
+      record["version"].positive? && (state["thread_ts"].nil? || state["thread_ts"] == record["thread_id"])
   end
 
   private
@@ -240,16 +255,7 @@ class SlackSchedulingWorkflow
     end
 
     def matching_conversation?(record)
-      fields = %w[id account peer]
-      record.is_a?(Hash) && record.slice(*fields) == @state.slice(*fields) &&
-        record["version"].is_a?(Integer) && record["version"].positive? &&
-        matching_period?(record) &&
-        (@state["thread_ts"].nil? || @state["thread_ts"] == record["thread_id"])
-    end
-
-    def matching_period?(record)
-      fields = %w[start_date end_date]
-      record.slice(*fields) == @state.slice(*fields)
+      SlackSchedulingWorkflow.matching_conversation?(record, @state)
     end
 
     def hold(notice, history_unchecked: false)

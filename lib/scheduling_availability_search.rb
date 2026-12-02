@@ -13,8 +13,10 @@ class SchedulingAvailabilitySearch < AvailabilitySearch
   # 両端を 2 日広げて時差を吸収し、候補を塞ぐ日は Google の日付をそのまま使う。
   EVENT_RANGE_MARGIN_DAYS = 2
 
-  def initialize(settings:, calendar_client:, pending_events: nil)
-    super
+  def initialize(settings:, calendar_client:, pending_events: nil, step_minutes: FreeSlotFinder::STEP_MINUTES,
+                 exclude_original: nil)
+    @exclude_original = exclude_original
+    super(settings:, calendar_client:, pending_events:, step_minutes:)
     @policy = SchedulingPolicy.new(settings)
   end
 
@@ -134,11 +136,13 @@ class SchedulingAvailabilitySearch < AvailabilitySearch
   end
 
   def fetch_events(first_date, last_date)
-    @calendar_client.list_events(
+    options = {
       time_min: local_midnight(first_date - EVENT_RANGE_MARGIN_DAYS),
       time_max: local_midnight(last_date + 1 + EVENT_RANGE_MARGIN_DAYS),
       for_scheduling: true
-    )
+    }
+    options[:exclude_original] = @exclude_original if @exclude_original
+    @calendar_client.list_events(**options)
   end
 
   def local_midnight(date)

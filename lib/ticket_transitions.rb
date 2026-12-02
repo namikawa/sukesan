@@ -48,11 +48,22 @@ module TicketTransitions
   # 呼び出し側が Google の予定を削除できるよう、遷移前のチケットを返す（revoke と同じ流儀）。
   # 仮押さえの全取りやめと同じ cancelled に合流させ、取消日時（cancelled_at）で区別できるようにする。
   def cancel_booking(ticket, now:)
+    return if TicketStatus.change_protected?(ticket)
     return nil unless TicketStatus.status(ticket, now: now) == "used" && !ticket["event_id"].to_s.empty?
 
     cancelled = ticket.merge("status" => "cancelled", "cancelled_at" => now.iso8601)
     cancelled["google_deleted"] = false if TicketStatus.scheduling?(ticket)
     [cancelled, ticket]
+  end
+
+  # 元の操作を照合し、予約・保護枠・連絡記録を同じ書き込みで切り替える。
+  def update_booking_change(ticket, expected:, attrs:, now:)
+    return unless TicketStatus.scheduling?(ticket) && %w[used cancelled].include?(ticket["status"])
+    return unless ticket["booking_change"] == expected
+    return if expected.nil? && (ticket["status"] != "used" || now >= TicketStatus.scheduling_expires_at(ticket))
+
+    updated = ticket.merge(attrs)
+    [updated, updated]
   end
 
   def create_scheduling(token, attrs:, now:)

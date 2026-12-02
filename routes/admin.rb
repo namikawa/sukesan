@@ -267,8 +267,8 @@ get "/auth/google/callback" do
       params[:code], redirect_uri: google_redirect_uri, code_verifier: verifier
     )
     # 連携時に主催者（管理者）のメールを取得し、トークンと一緒に保存する。
-    TokenStore.save(token.to_hash.merge("admin_email" => fetch_google_email(token),
-                                        "scheduling_connection_id" => SecureRandom.uuid))
+    account = google_account_attributes(token).merge("scheduling_connection_id" => SecureRandom.uuid)
+    TokenStore.save(token.to_hash.merge(account))
   end
   AuditLog.record(:oauth_connect, ip: client_ip, target: "google")
   session[:flash] = "Google と連携しました。"

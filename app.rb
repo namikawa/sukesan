@@ -309,3 +309,4 @@ end
 require_relative "routes/guest"
 require_relative "routes/admin"
 require_relative "routes/api_v1"
+require_relative "routes/admin_booking_changes"
