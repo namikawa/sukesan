@@ -36,6 +36,263 @@ RSpec.describe "Slack の DM と日程調整 API" do
     end)
   end
 
+  it "所有者が設定した期限に同じスレッドへ一度だけフォローし、元の候補番号で予約する" do
+    insert = accept_booking
+    stub_reply_pages
+    with_offered_case do |worker, api, id, restart|
+      worker.once
+      waiting = worker.waiting_cases.fetch("cases").fetch(0)
+      expect(waiting).to include("id" => id, "title" => "設計相談", "peer" => "UPEER", "waiting_kind" => "initial_offer",
+                                 "followup_status" => "unset")
+      deadline = friday + 60
+      updated = worker.set_followup(id:, version: waiting.fetch("version"), followup_at: deadline.iso8601)
+      expect(updated).to include("followup_status" => "scheduled")
+      offer = api.get_conversation(id:).fetch("offer")
+
+      allow(Time).to receive(:now).and_return(deadline)
+      worker = restart.call
+      worker.once
+      worker.once
+      expect(outbox.size).to eq(2)
+      expect(outbox.last).to include("thread_ts" => root_ts, "text" => SlackSchedulingFollowup::FOLLOWUP_TEXT)
+      sent = worker.waiting_cases.fetch("cases").fetch(0)
+      expect(sent).to include("followup_status" => "sent", "waiting_since" => waiting.fetch("waiting_since"))
+      expect(api.get_conversation(id:).fetch("offer")).to eq(offer)
+
+      allow(Time).to receive(:now).and_return(deadline + 60)
+      confirm_third_option(worker, api, id)
+      expect_single_confirmation(insert, post_count: 3)
+      expect(worker.waiting_cases).to eq("cases" => [], "incomplete" => false)
+    end
+  end
+
+  it "最初の候補の記録応答が途切れても、履歴確認前の期限変更を復旧後に保つ" do
+    stub_reply_pages
+    lost = lose_record_sent_response
+    initial_deadline = friday + 60
+    with_offered_case(followup_at: initial_deadline.iso8601) do |worker, api, id, restart|
+      expect(lost).to have_been_requested.once
+      expect(api.get_conversation(id:)).to include("status" => "awaiting_reply", "thread_id" => root_ts)
+      expect(worker.waiting_cases).to eq("cases" => [], "incomplete" => true)
+      detail = worker.followup_detail(id:)
+      expect(detail).to include("waiting_kind" => "initial_offer", "incomplete" => true,
+                                "followup_at" => initial_deadline.utc.iso8601)
+      expect(detail).not_to have_key("checked_at")
+
+      version = detail.fetch("version")
+      deadline = friday + 180
+      changed = worker.set_followup(id:, version:, followup_at: deadline.iso8601)
+      expect(changed.fetch("version")).not_to eq(version)
+      restarted = restart.call
+      restarted.once
+      expect(restarted.followup_detail(id:)).to eq(changed)
+      expect(restarted.waiting_cases).to eq("cases" => [], "incomplete" => true)
+      expect(lost).to have_been_requested.once
+
+      allow(Time).to receive(:now).and_return(initial_deadline)
+      restarted.once
+      expect(outbox.size).to eq(1)
+      expect(restarted.set_followup(id:, version:, followup_at: deadline.iso8601)).to eq(changed)
+      expect(restarted.followup_detail(id:)).to include("version" => changed.fetch("version"))
+      expect(restarted.waiting_cases.fetch("cases").size).to eq(1)
+
+      allow(Time).to receive(:now).and_return(deadline)
+      restarted.once
+      restarted.once
+      expect(outbox.size).to eq(2)
+      expect(outbox.last).to include("thread_ts" => root_ts, "text" => SlackSchedulingFollowup::FOLLOWUP_TEXT)
+    end
+  end
+
+  it "再提案の記録応答が途切れても、新しい版で期限を設定・解除できる" do
+    stub_reply_pages
+    with_offered_case do |worker, api, id, restart|
+      worker.once
+      old = set_observed_followup(worker, id, friday + 60)
+      allow(Time).to receive(:now).and_return(friday + 30)
+      incoming << reply("木曜午後は空いていますか？", "000011")
+      progress(worker, id) { api.get_conversation(id:)["status"] == "needs_offer" }
+      lost = lose_record_sent_response(initial: false)
+      allow(Time).to receive(:now).and_return(friday + 31)
+      progress(worker, id) { outbox.size == 2 && api.get_conversation(id:)["status"] == "awaiting_reply" }
+      expect(lost).to have_been_requested.once
+
+      detail = worker.followup_detail(id:)
+      expect(detail).to include("waiting_kind" => "counteroffer", "incomplete" => true, "followup_at" => nil)
+      expect(detail.fetch("version")).not_to eq(old.fetch("version"))
+      expect(worker.waiting_cases).to eq("cases" => [], "incomplete" => true)
+      expect do
+        worker.set_followup(id:, version: old.fetch("version"), followup_at: nil)
+      end.to raise_error(SlackSchedulingWorker::FollowupConflict)
+
+      updated = set_observed_followup(worker, id, friday + 90)
+      version = updated.fetch("version")
+      cleared = worker.set_followup(id:, version:, followup_at: nil)
+      restarted = restart.call
+      restarted.once
+      expect(restarted.set_followup(id:, version:, followup_at: nil)).to eq(cleared)
+      expect(restarted.followup_detail(id:)).to include("version" => cleared.fetch("version"), "followup_at" => nil)
+      allow(Time).to receive(:now).and_return(friday + 91)
+      restarted.once
+      expect(outbox.size).to eq(2)
+    end
+  end
+
+  {
+    "Slack の投稿応答" => :response,
+    "Slack の履歴にある操作 ID" => :history
+  }.each do |source, confirmation|
+    it "#{source}で聞き返しを確定した直後に停止しても、同じ版で期限を管理できる" do
+      stub_reply_pages
+      with_offered_case do |worker, _, id, restart|
+        previous = worker.followup_detail(id:).fetch("version")
+        allow(Time).to receive(:now).and_return(monday)
+        incoming << reply("どちらにするか迷っています。", "000001")
+        worker = recover_clarification_via_history(worker, restart) if confirmation == :history
+        expect(stop_after_clarification_checkpoint(worker)).to be true
+        expect(outbox.size).to eq(2)
+
+        worker = restart.call
+        detail = worker.followup_detail(id:)
+        expect(detail).to include("waiting_kind" => "clarification", "incomplete" => true)
+        expect(detail).not_to have_key("checked_at")
+        version = detail.fetch("version")
+        expect(version).not_to eq(previous)
+        expect(worker.waiting_cases).to eq("cases" => [], "incomplete" => true)
+        deadline = monday + 60
+        changed = worker.set_followup(id:, version:, followup_at: deadline.iso8601)
+
+        worker.once
+        expect(worker.followup_detail(id:)).to include(
+          "version" => changed.fetch("version"), "followup_at" => deadline.utc.iso8601
+        )
+        allow(Time).to receive(:now).and_return(deadline + 1)
+        expect(worker.set_followup(id:, version:, followup_at: deadline.iso8601)).to eq(changed)
+        worker.once
+        worker.once
+        expect(outbox.size).to eq(3)
+        expect(outbox.last).to include("thread_ts" => root_ts, "text" => SlackSchedulingFollowup::FOLLOWUP_TEXT)
+      end
+    end
+  end
+
+  it "旧形式の案件は、最初の返信履歴取得が429で失敗しても確認が終わるまで期限を受け付けない" do
+    stub_reply_pages
+    with_offered_case do |worker, _, id, restart, directory|
+      rewrite_legacy_case(directory, id)
+      expect_unchecked_legacy_wait(worker, id)
+      expect_legacy_wait_after_history(restart, id, "initial_offer")
+    end
+  end
+
+  { "offer" => "initial_offer", "clarification" => "clarification" }.each do |delivery_kind, waiting_kind|
+    %w[sent posting].each do |stage|
+      it "旧形式の#{delivery_kind}の#{stage}を復旧しても、返信履歴の初回確認までは期限を受け付けない" do
+        stub_reply_pages
+        stub_request(:get, "https://slack.com/api/conversations.history")
+          .with(query: hash_including("channel" => "D123"))
+          .to_return { json_result(ok: true, messages: outbox, has_more: false) }
+        with_offered_case do |worker, api, id, restart, directory|
+          if delivery_kind == "clarification"
+            allow(Time).to receive(:now).and_return(monday)
+            incoming << reply("どちらにするか迷っています。", "000001")
+            worker.once
+            expect(outbox.size).to eq(2)
+          end
+          record = api.get_conversation(id:)
+          rewrite_legacy_case(directory, id) do |saved|
+            restore_legacy_delivery(saved, record, delivery_kind, stage)
+          end
+
+          worker = restart.call
+          expect_unchecked_legacy_wait(worker, id)
+          expect(worker.once.fetch("cases").first).to include("status" => "active")
+          expect_unchecked_legacy_wait(worker, id)
+          expect_legacy_wait_after_history(restart, id, waiting_kind)
+          expect(outbox.size).to eq(delivery_kind == "offer" ? 1 : 2)
+        end
+      end
+    end
+  end
+
+  it "Slack 認証が復旧しても、履歴を再確認するまでは確認済み日時と未確認の表示を保持する" do
+    stub_reply_pages
+    with_offered_case do |worker, _, id, restart|
+      worker.once
+      initial_check = worker.followup_detail(id:).fetch("checked_at")
+      allow(Time).to receive(:now).and_return(friday + 30)
+      denied = stub_request(:post, "https://slack.com/api/auth.test").to_return(
+        json_result(ok: false, error: "invalid_auth")
+      )
+      expect(worker.once.fetch("cases")).to include(
+        "id" => id, "status" => "needs_attention", "notice" => "slack_access_denied"
+      )
+      expect { worker.followup_detail(id:) }.to raise_error(SlackSchedulingClient::AccessDenied)
+      remove_request_stub(denied)
+
+      worker = restart.call
+      expect(worker.followup_detail(id:)).to include("checked_at" => initial_check, "incomplete" => true)
+      list = worker.waiting_cases
+      expect(list.fetch("incomplete")).to be true
+      expect(list.fetch("cases").first).to include("checked_at" => initial_check)
+
+      worker.resume(id:)
+      expect(worker.followup_detail(id:)).to include("checked_at" => (friday + 30).utc.iso8601)
+      expect(worker.followup_detail(id:)).not_to have_key("incomplete")
+      expect(worker.waiting_cases).to include("incomplete" => false)
+    end
+  end
+
+  it "前回のフォローの照合だけが繰り返し429になっても、再提案に指定した新しい期限で送る" do
+    checks = Hash.new(0)
+    recovery_times = [friday + 61, friday + 122]
+    stub_reply_pages do |query|
+      if recovery_times.include?(Time.now) && query["oldest"] == root_ts
+        checks[Time.now] += 1
+        slack_rate_limit if checks[Time.now] == 2
+      end
+    end
+    lost_response = stub_request(:post, "https://slack.com/api/chat.postMessage")
+                    .with { |request| JSON.parse(request.body)["text"] == SlackSchedulingFollowup::FOLLOWUP_TEXT }
+                    .to_return do |request|
+                      save_slack_post(request)
+                      raise Timeout::Error
+                    end
+
+    with_offered_case do |worker, api, id, restart|
+      worker.once
+      set_observed_followup(worker, id, friday + 60)
+      allow(Time).to receive(:now).and_return(friday + 60)
+      worker.once
+      expect(lost_response).to have_been_requested.once
+      remove_request_stub(lost_response)
+
+      recovery_times.each do |time|
+        allow(Time).to receive(:now).and_return(time)
+        worker = restart.call
+        expect(worker.once).to include("retry_after" => 60)
+      end
+      expect(worker.followup_detail(id:)).to include("followup_status" => "unconfirmed")
+
+      allow(Time).to receive(:now).and_return(friday + 183)
+      worker.once
+      expect(outbox.size).to eq(2)
+      incoming << reply("木曜午後は空いていますか？", "000011")
+      progress(worker, id) { api.get_conversation(id:)["status"] == "needs_offer" }
+      allow(Time).to receive(:now).and_return(friday + 184)
+      progress(worker, id) { outbox.size == 3 && api.get_conversation(id:)["status"] == "awaiting_reply" }
+      worker.once
+      expect(worker.followup_detail(id:)).to include("waiting_kind" => "counteroffer", "followup_status" => "unset")
+      set_observed_followup(worker, id, friday + 243)
+
+      allow(Time).to receive(:now).and_return(friday + 243)
+      restart.call.once
+      expect(outbox.size).to eq(4)
+      expect(outbox.last).to include("thread_ts" => root_ts, "text" => SlackSchedulingFollowup::FOLLOWUP_TEXT)
+      expect(worker.followup_detail(id:)).to include("followup_status" => "sent")
+    end
+  end
+
   it "二度の聞き返し後も最初の元投稿の編集を確認し、矛盾を解消した新しい番号で確定する" do
     insert = accept_booking
     cursors = []
@@ -650,7 +907,7 @@ RSpec.describe "Slack の DM と日程調整 API" do
     end
   end
 
-  def with_offered_case
+  def with_offered_case(followup_at: nil)
     Dir.mktmpdir("sukesan-slack-integration-") do |dir|
       api, slack = clients(dir)
       directory = File.join(dir, "cases")
@@ -659,16 +916,112 @@ RSpec.describe "Slack の DM と日程調整 API" do
         SlackSchedulingWorker.new(workflow:, directory:)
       end
       worker = restart.call
-      id = start_case(worker)
+      id = start_case(worker, followup_at:)
       progress(worker, id) { outbox.size == 1 && api.get_conversation(id:)["status"] == "awaiting_reply" }
-      yield worker, api, id, restart
+      yield worker, api, id, restart, directory
     end
   end
 
-  def start_case(worker)
+  def start_case(worker, followup_at: nil)
     input = { operation_id: "offer-friday", peer: "UPEER", requester_name: "先方", title: "設計相談",
               duration_minutes: 30, start_date: "2026-12-08", end_date: "2026-12-11" }
-    worker.start(**input).fetch("id")
+    worker.start(**input, followup_at:).fetch("id")
+  end
+
+  def lose_record_sent_response(initial: true)
+    local_app = app
+    endpoint = %r{\Ahttp://127\.0\.0\.1:3000/api/v1/scheduling/conversations/conversation_[0-9a-f]+/actions\z}
+    disconnected = lambda do |env|
+      status, = local_app.call(env.merge("REMOTE_ADDR" => "127.0.0.1"))
+      expect(status).to eq(200)
+      raise Net::ReadTimeout
+    end
+    stub = stub_request(:post, endpoint).with { |request| record_sent_request?(request, initial:) }
+    stub.to_rack(disconnected)
+    stub
+  end
+
+  def record_sent_request?(request, initial:)
+    action = JSON.parse(request.body)
+    initial_post = action["thread_id"] == action["message_id"]
+    action["action"] == "record_sent" && initial_post == initial
+  end
+
+  def set_observed_followup(worker, id, deadline)
+    version = worker.followup_detail(id:).fetch("version")
+    worker.set_followup(id:, version:, followup_at: deadline.iso8601)
+  end
+
+  def recover_clarification_via_history(worker, restart)
+    lost = stub_request(:post, "https://slack.com/api/chat.postMessage")
+           .with { |request| JSON.parse(request.body)["text"] == SlackSchedulingReply.clarification }
+           .to_return do |request|
+             save_slack_post(request)
+             raise Net::ReadTimeout
+           end
+    worker.once
+    expect(lost).to have_been_requested.once
+    remove_request_stub(lost)
+    restart.call
+  end
+
+  def stop_after_clarification_checkpoint(worker)
+    allow(worker).to receive(:write_case).and_wrap_original do |write, id, state|
+      write.call(id, state)
+      if state["clarification_ts"] || state["delivery"]&.values_at("kind", "stage") == %w[clarification sent]
+        throw :clarification_saved, true
+      end
+    end
+    catch(:clarification_saved) do
+      worker.once
+      false
+    end
+  end
+
+  def rewrite_legacy_case(directory, id)
+    path = File.join(directory, "#{id}.json")
+    state = JSON.parse(File.read(path)).except("waiting").reject { |key, _| key.start_with?("followup_") }
+    state = yield(state) if block_given?
+    File.write(path, JSON.generate(state))
+  end
+
+  def restore_legacy_delivery(state, record, kind, stage)
+    message = outbox.last
+    delivery = { "kind" => kind, "stage" => stage, "version" => record.fetch("version"),
+                 "operation_id" => message.fetch("blocks").first.fetch("block_id"), "offset" => 0 }
+    delivery["message_ts"] = message.fetch("ts") if stage == "sent"
+    absent = kind == "offer" ? %w[thread_ts offer_ts after_ts] : %w[clarification_ts]
+    state.except(*absent).merge("delivery" => delivery)
+  end
+
+  def expect_unchecked_legacy_wait(worker, id)
+    expect(worker.waiting_cases).to eq("cases" => [], "incomplete" => true)
+    detail = worker.followup_detail(id:)
+    expect(detail).to include("incomplete" => true)
+    expect(detail).not_to have_key("version")
+    expect do
+      worker.set_followup(id:, version: "old-version", followup_at: "2026-12-08T00:00:00Z")
+    end.to raise_error(SlackSchedulingWorker::FollowupConflict)
+  end
+
+  def expect_legacy_wait_after_history(restart, id, kind)
+    worker = interrupt_legacy_history(restart, id)
+    worker.once
+    detail = worker.followup_detail(id:)
+    expect(detail).to include("waiting_kind" => kind, "followup_at" => nil, "followup_status" => "unset")
+    expect(worker.waiting_cases).to eq("cases" => [detail], "incomplete" => false)
+    expect(set_observed_followup(worker, id, Time.now + 90)).to include("followup_status" => "scheduled")
+  end
+
+  def interrupt_legacy_history(restart, id)
+    worker = restart.call
+    limit = stub_reply_pages { slack_rate_limit }
+    expect(worker.once).to include("retry_after" => 60)
+    worker = restart.call
+    expect_unchecked_legacy_wait(worker, id)
+    remove_request_stub(limit)
+    allow(Time).to receive(:now).and_return(Time.now + 61)
+    worker
   end
 
   def accept_booking

@@ -3,6 +3,7 @@
 require "date"
 require "json"
 require "net/http"
+require "openssl"
 require "uri"
 require "zlib"
 
@@ -29,6 +30,10 @@ class SchedulingAvailabilityClient # rubocop:disable Metrics/ClassLength
   REQUEST_ID_PATTERN = "availability_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
   STORED_REQUEST_ID_PATTERN = "availability_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}"
   CONVERSATION_ID_PATTERN = "conversation_[0-9a-f]{64}"
+  CONVERSATION_STATUSES = %w[started offer_ready offer_sending awaiting_reply needs_offer owner_approval_pending
+                             booking_pending confirmed confirmation_sending completed closed].freeze
+  FOLLOWUP_REQUIRED_FIELDS = %w[id account peer title status].freeze
+  FOLLOWUP_OPTIONAL_FIELDS = %w[thread_id offer_message_id].freeze
   KEY_PATTERN = /\A[0-9a-f]{64}(?:\r?\n)?\z/
   INVALID_RESPONSE = "SUKESAN API の空き検索結果を読み取れませんでした。"
   REDIRECT_MESSAGE = "SUKESAN API がリダイレクトを返しました。接続方式とポートを確認してください。"
@@ -81,6 +86,10 @@ class SchedulingAvailabilityClient # rubocop:disable Metrics/ClassLength
     conversation_response(json_post("#{API_PATH}/conversations", arguments))
   end
 
+  def start_key_binding(operation_id)
+    OpenSSL::HMAC.hexdigest("SHA256", @key, "sukesan-slack-start/v1:#{operation_id}")
+  end
+
   def get_conversation(id:)
     request = Net::HTTP::Get.new(conversation_path(id), request_headers)
     conversation_response(request)
@@ -90,11 +99,42 @@ class SchedulingAvailabilityClient # rubocop:disable Metrics/ClassLength
     conversation_response(json_post("#{API_PATH}/conversations/resolve", arguments))
   end
 
+  def followup_cases(account:, ids:)
+    request = json_post("#{API_PATH}/conversations/followup_cases", { account:, ids: })
+    project_followup_cases(conversation_response(request), account:, ids:)
+  end
+
   def advance_conversation(id:, operation:)
     conversation_response(json_post("#{conversation_path(id)}/actions", operation))
   end
 
   private
+
+  def project_followup_cases(data, account:, ids:)
+    rows = project_object(data, "cases")["cases"]
+    raise RequestError unless rows.is_a?(Array)
+
+    cases = rows.map { |row| project_followup_case(row, account) }
+    returned_ids = cases.map { |row| row.fetch("id") }
+    raise RequestError unless ids.intersection(returned_ids).size == returned_ids.size
+
+    cases
+  rescue TypeError
+    raise RequestError, cause: nil
+  end
+
+  def project_followup_case(row, account)
+    result = project_object(row, *FOLLOWUP_REQUIRED_FIELDS, *FOLLOWUP_OPTIONAL_FIELDS)
+    raise RequestError unless result["account"] == account && CONVERSATION_STATUSES.include?(result["status"])
+    raise RequestError unless result.values_at(*FOLLOWUP_REQUIRED_FIELDS).all? { |value| nonempty_string?(value) }
+
+    optional_values = result.values_at(*FOLLOWUP_OPTIONAL_FIELDS).compact
+    raise RequestError unless optional_values.all? { |value| nonempty_string?(value) }
+
+    result
+  end
+
+  def nonempty_string?(value) = value.is_a?(String) && !value.empty?
 
   def conversation_path(id)
     raise RequestError unless id.is_a?(String) && /\A#{CONVERSATION_ID_PATTERN}\z/.match?(id)

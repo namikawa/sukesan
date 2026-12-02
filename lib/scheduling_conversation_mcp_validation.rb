@@ -59,6 +59,13 @@ module SchedulingConversationMcpValidation
     operation[:action] == "begin_send" && snapshot["applied"] == true
   end
 
+  def slack_stop_guidance(snapshot, operation)
+    return unless operation[:action] == "stop" && snapshot.values_at("status", "close_reason") == %w[closed stopped]
+    return unless snapshot.fetch("account").start_with?("slack:")
+
+    "Slack へのフォローが行き違いで、停止の完了後に1通届くことがあります。"
+  end
+
   def unchanged_send?(snapshot, operation)
     operation[:action] == "check_send" && snapshot["applied"] == false &&
       snapshot.values_at("version", "send_operation_id") == operation.values_at(:expected_version, :send_operation_id)

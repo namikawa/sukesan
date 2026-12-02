@@ -115,7 +115,8 @@ class SchedulingConversationMcp
       raise CLIENT::RequestError unless snapshot["id"] == arguments.fetch(:id)
 
       validate_applied!(snapshot, operation) if snapshot["applied"]
-      respond(snapshot, send_guidance: send_guidance(snapshot, operation))
+      guidance = slack_stop_guidance(snapshot, operation) || send_guidance(snapshot, operation)
+      respond(snapshot, guidance:)
     end
   end
 
@@ -139,8 +140,8 @@ class SchedulingConversationMcp
     "窓口に未投稿を証明する記録がある場合だけ、同じ操作の送信を再開してください。" if unchanged_send?(snapshot, operation)
   end
 
-  def respond(snapshot, send_guidance: nil)
-    notes = [JSON.generate(snapshot), send_guidance || instruction_for(snapshot)].compact
+  def respond(snapshot, guidance: nil)
+    notes = [JSON.generate(snapshot), guidance || instruction_for(snapshot)].compact
     MCP::Tool::Response.new(notes.map { |text| { type: "text", text: } }, structured_content: snapshot)
   end
 

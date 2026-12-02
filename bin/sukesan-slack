@@ -13,10 +13,15 @@ class SlackSchedulingCommand
     使い方
       bin/sukesan-slack start --operation-id ID --peer USER --requester-name NAME --title TITLE
                              --duration-minutes MINUTES --start-date YYYY-MM-DD --end-date YYYY-MM-DD
+                             [--followup-at DATETIME]
       bin/sukesan-slack once
       bin/sukesan-slack run
       bin/sukesan-slack status [ID]
       bin/sukesan-slack resume ID
+      bin/sukesan-slack waiting
+      bin/sukesan-slack detail ID
+      bin/sukesan-slack followup ID VERSION DATETIME
+      bin/sukesan-slack followup ID VERSION --clear
   TEXT
 
   def call(args)
@@ -40,7 +45,9 @@ class SlackSchedulingCommand
     case command
     when "start" then start(args)
     when "once", "run" then poll(command, args)
-    when "status", "resume" then inspect_case(command, args)
+    when "status", "resume", "detail" then inspect_case(command, args)
+    when "waiting" then waiting(args)
+    when "followup" then followup(args)
     else abort USAGE
     end
   end
@@ -60,6 +67,7 @@ class SlackSchedulingCommand
       START_OPTIONS.each do |key|
         config.on("--#{key.to_s.tr('_', '-')} VALUE") { |value| options[key] = value }
       end
+      config.on("--followup-at DATETIME") { |value| options[:followup_at] = value }
     end
     parser.parse!(args)
     abort USAGE unless args.empty? && (START_OPTIONS - options.keys).empty?
@@ -80,11 +88,29 @@ class SlackSchedulingCommand
   end
 
   def inspect_case(command, args)
-    abort USAGE if args.length > 1 || (command == "resume" && args.empty?)
+    abort USAGE if args.length > 1 || (command != "status" && args.empty?)
 
     id = args.first
-    result = command == "status" ? worker.status(id:) : worker.resume(id:)
+    result = case command
+             when "status" then SlackSchedulingWorker.local_status(id:)
+             when "resume" then worker.resume(id:)
+             when "detail" then worker.followup_detail(id:)
+             end
     puts JSON.generate(result)
+  end
+
+  def waiting(args)
+    abort USAGE unless args.empty?
+
+    puts JSON.generate(worker.waiting_cases)
+  end
+
+  def followup(args)
+    abort USAGE unless args.length == 3
+
+    id, version, deadline = args
+    followup_at = deadline unless deadline == "--clear"
+    puts JSON.generate(worker.set_followup(id:, version:, followup_at:))
   end
 
   def worker = SlackSchedulingWorker.from_env

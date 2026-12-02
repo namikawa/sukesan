@@ -316,7 +316,356 @@ RSpec.describe SlackSchedulingWorkflow do
                                        "in_reply_to" => followup, "reply_kind" => "declined")
       ).and_return(offered.merge("status" => "closed", "reply" => { "message_id" => reply_ts }))
 
-      expect(tick(tick(waiting_state.merge("delivery" => intent)))).to include("last_reply_ts" => reply_ts)
+      first = tick(waiting_state.merge("delivery" => intent, "followup_at" => "2026-12-09T12:00:00+09:00"))
+      expect(first).to include("followup_at" => nil, "followup_unchecked" => true,
+                               "followup_wait" => { "kind" => "counteroffer", "message_ts" => followup })
+      expect(tick(first)).to include("last_reply_ts" => reply_ts)
+    end
+  end
+
+  describe "返信待ちのフォロー" do
+    let(:followup_deadline) { Time.at(Rational(root) + 10).utc }
+    let(:deadline_at) { followup_deadline.iso8601 }
+    let(:wait) { { "kind" => "initial_offer", "message_ts" => root } }
+    let(:scheduled) do
+      waiting_state.merge("followup_wait" => wait, "followup_at" => deadline_at, "followup_version" => "scheduled")
+    end
+    let(:reminder_ts) { "#{followup_deadline.to_i + 1}.000001" }
+    let(:reminder_text) { SlackSchedulingFollowup::FOLLOWUP_TEXT }
+
+    context "初回候補を投稿するとき" do
+      before do
+        expect(api).to receive(:get_conversation).with(id:).and_return(ready)
+        expect(slack).to receive(:open_dm).with(peer:).and_return(channel)
+        begin_send = hash_including("action" => "begin_send")
+        expect(api).to receive(:advance_conversation).with(id:, operation: begin_send) do |args|
+          marker = args.fetch(:operation).fetch("operation_id")
+          ready.merge("status" => "offer_sending", "version" => 3, "send_operation_id" => marker, "applied" => true)
+        end
+        expect(slack).to receive(:post_message).with(channel:, thread_ts: nil, text: anything,
+                                                     block_id: anything).and_return(root)
+        expect(api).to receive(:advance_conversation).with(id:, operation: hash_including("action" => "record_sent"))
+                                                     .and_return(waiting)
+      end
+
+      it "期限前に実際に送られれば初回指定を引き継ぎ、投稿前の版は失効させる" do
+        state = start_state.merge("followup_at" => deadline_at, "followup_version" => "before-post",
+                                  "followup_update" => { "version" => "original" })
+
+        posted = tick(state)
+        expect(posted).to include("followup_at" => deadline_at, "followup_wait" => wait, "waiting" => nil,
+                                  "followup_update" => nil, "followup_version" => a_string_matching(/\A[a-f0-9-]+\z/))
+      end
+
+      it "実際の送信時刻が期限を過ぎていれば初回指定を見送る" do
+        state = start_state.merge("followup_at" => Time.at(Rational(root) - 1).utc.iso8601)
+
+        expect(tick(state)).to include("followup_at" => nil, "followup_wait" => wait)
+      end
+    end
+
+    it "初回の候補が投稿前に古くなり再検索が必要になっても初回指定を保持する" do
+      expect(api).to receive(:get_conversation).with(id:).and_return(record.merge("status" => "needs_offer"))
+      expect(api).to receive(:search).and_return({ "slots" => slots, "request_id" => request_id })
+      expect(api).to receive(:advance_conversation).with(id:, operation: hash_including("action" => "prepare_offer"))
+                                                   .and_return(ready)
+
+      state = start_state.merge("followup_at" => deadline_at, "followup_version" => "original")
+      expect(tick(state)).to include("followup_at" => deadline_at, "followup_version" => "original")
+    end
+
+    it "従来の聞き返しは元の返信より後に実際に投稿された日時で待ちを識別する" do
+      expect(api).to receive(:get_conversation).with(id:).and_return(waiting)
+      state = waiting_state.merge("clarification_ts" => followup, "last_reply_ts" => reply_ts,
+                                  "reply_through_ts" => reply_ts, "reply_observations" => { reply_ts => nil })
+      expect(slack).to receive(:replies).with(**reply_request(oldest: reply_ts, inclusive: true))
+                                        .and_return(page([incoming("まだ分かりません")]))
+
+      observed = tick(state)
+      expect(observed).to include("followup_at" => nil, "followup_unchecked" => nil)
+      expect(observed.fetch("waiting")).to include("kind" => "clarification", "message_ts" => followup,
+                                                   "checked_at" => a_string_matching(/Z\z/))
+    end
+
+    it "期限後に返信履歴と案件をこの順で照合してから一度だけ送る" do
+      allow(Time).to receive(:now).and_return(followup_deadline)
+      expect(api).to receive(:get_conversation).with(id:).ordered.and_return(waiting)
+      expect(slack).to receive(:replies).with(**reply_request).ordered.and_return(page([]))
+      expect(api).to receive(:get_conversation).with(id:).ordered.and_return(waiting)
+      expect(slack).to receive(:post_message).with(channel:, thread_ts: root, text: reminder_text,
+                                                   block_id: anything).ordered do |arguments|
+        expect(saved.last).to include("followup_status" => "posting",
+                                      "followup_delivery" => { "operation_id" => arguments.fetch(:block_id),
+                                                               "message_ts" => root })
+        reminder_ts
+      end
+      sent = tick(scheduled)
+      expect(sent).to include(waiting_state.merge("followup_status" => "sent", "followup_at" => deadline_at))
+      expect(sent.fetch("followup_version")).not_to eq("scheduled")
+      expect(sent.fetch("waiting")).to include(wait)
+
+      expect(api).to receive(:get_conversation).with(id:).ordered.and_return(waiting)
+      expect(slack).to receive(:replies).with(**reply_request).ordered.and_return(page([]))
+      expect(tick(sent)).to include("followup_status" => "sent")
+    end
+
+    it "期限後でも投稿直前に停止が確認できれば送らない" do
+      allow(Time).to receive(:now).and_return(followup_deadline)
+      expect(api).to receive(:get_conversation).with(id:).and_return(waiting, waiting.merge("status" => "closed"))
+      expect(slack).to receive(:replies).with(**reply_request).and_return(page([]))
+      expect(slack).not_to receive(:post_message)
+
+      expect(tick(scheduled)).to include("waiting" => nil, "followup_at" => nil)
+    end
+
+    it "履歴の続きが429で止まった後に届いた曖昧な返信で古い期限が失効する" do
+      allow(Time).to receive(:now).and_return(followup_deadline)
+      allow(api).to receive(:get_conversation).with(id:).and_return(waiting)
+      late_reply = incoming("まだ確認中です", message_ts: reminder_ts)
+      expect(slack).to receive(:replies).with(**reply_request).and_return(page([], cursor: "page2"), page([late_reply]))
+      expect(slack).to receive(:replies).with(**reply_request(cursor: "page2"))
+                                        .and_raise(SlackSchedulingClient::RateLimited.new("1"))
+      expect { tick(scheduled) }.to raise_error(SlackSchedulingClient::RateLimited)
+      checkpoint = saved.last
+      expect(checkpoint).to include("followup_unchecked" => true, "followup_version" => "scheduled")
+
+      expect(slack).to receive(:replies).with(**reply_request(cursor: "page2")).and_return(page([]))
+      clarify_ts = "#{(followup_deadline + 2).to_i}.000001"
+      expect(slack).to receive(:post_message).with(channel:, thread_ts: root, text: SlackSchedulingReply.clarification,
+                                                   block_id: anything).and_return(clarify_ts)
+
+      after = tick(checkpoint)
+      expect(after).to include("followup_at" => nil, "waiting" => nil,
+                               "followup_wait" => { "kind" => "clarification", "message_ts" => clarify_ts })
+      expect(after.fetch("followup_version")).not_to eq("scheduled")
+    end
+
+    { "file_share形式" => { subtype: "file_share" }, "subtype省略形式" => {} }.each do |format, attributes|
+      it "#{format}で本人の空本文ファイル共有は待ちを終了し、続く番号の返信は単独で受け付ける" do
+        allow(Time).to receive(:now).and_return(followup_deadline)
+        allow(api).to receive(:get_conversation).with(id:).and_return(waiting)
+        file = incoming("", files: [{ "id" => "FFILE" }], **attributes)
+        choice = incoming("1番でお願いします", message_ts: followup, files: [{ "id" => "FCHOICE" }])
+        expect(slack).to receive(:replies).with(**reply_request).and_return(page([file]), page([file, choice]))
+        expect(slack).not_to receive(:post_message)
+        expect(api).to receive(:advance_conversation).with(
+          id:, operation: hash_including("action" => "receive_reply", "selected_position" => 1,
+                                         "message_id" => followup)
+        ).and_return(waiting.merge("status" => "booking_pending", "reply" => { "message_id" => followup }))
+
+        answered = tick(scheduled)
+        expect(answered).to include("followup_at" => nil, "waiting" => nil)
+        expect(answered.dig("followup_wait", "answered")).to be(true)
+        expect(answered.fetch("followup_version")).not_to eq("scheduled")
+        expect(tick(answered)).to include("last_reply_ts" => followup)
+      end
+    end
+
+    it "別人・別スレッド・Botからのファイル共有では待ちを終了しない" do
+      allow(Time).to receive(:now).and_return(followup_deadline)
+      allow(api).to receive(:get_conversation).with(id:).and_return(waiting)
+      file = incoming("", subtype: "file_share", files: [{ "id" => "FFILE" }])
+      messages = [file.merge("user" => "UOTHER"), file.merge("thread_ts" => followup),
+                  file.merge("bot_id" => "BAPP2"), file.merge("app_id" => "AOTHER"), file.merge("channel" => "DOTHER"),
+                  file.merge("ts" => root), incoming("", subtype: "me_message")]
+      expect(slack).to receive(:replies).with(**reply_request).and_return(page(messages))
+      expect(slack).to receive(:post_message).with(channel:, thread_ts: root, text: reminder_text,
+                                                   block_id: anything).and_return(reminder_ts)
+
+      expect(tick(scheduled)).to include("followup_status" => "sent", "waiting" => hash_including(wait))
+    end
+
+    it "以前の版で中断した履歴を先頭から確認し直してファイル共有を見落とさない" do
+      allow(Time).to receive(:now).and_return(followup_deadline)
+      allow(api).to receive(:get_conversation).with(id:).and_return(waiting)
+      file = incoming("", subtype: "file_share", files: [{ "id" => "FFILE" }])
+      expect(slack).to receive(:replies).with(**reply_request).and_return(page([], cursor: "page2"), page([file]))
+      expect(slack).to receive(:replies).with(**reply_request(cursor: "page2"))
+                                        .and_raise(SlackSchedulingClient::RateLimited.new("1"))
+      expect { tick(scheduled) }.to raise_error(SlackSchedulingClient::RateLimited)
+      scan = saved.last.fetch("message_scan")
+      old_query = scan.fetch("query").merge("format" => 8)
+      interrupted = saved.last.merge("message_scan" => scan.merge("query" => old_query))
+      expect(slack).not_to receive(:post_message)
+
+      expect(tick(interrupted)).to include("followup_at" => nil, "waiting" => nil, "message_scan" => nil)
+    end
+
+    it "Slack が429で未投稿を明示したときは期限を変更でき、元の期限では再送しない" do
+      allow(Time).to receive(:now).and_return(followup_deadline)
+      allow(api).to receive(:get_conversation).with(id:).and_return(waiting)
+      allow(slack).to receive(:replies).with(**reply_request).and_return(page([]))
+      expect(slack).to receive(:post_message).with(channel:, thread_ts: root, text: reminder_text,
+                                                   block_id: anything).and_raise(SlackSchedulingClient::RateLimited.new("2"))
+      expect { tick(scheduled) }.to raise_error(SlackSchedulingClient::RateLimited)
+      expect(saved.last).to include("followup_status" => nil, "followup_delivery" => nil)
+      revised = saved.last.merge("followup_at" => (followup_deadline + 30).iso8601, "followup_version" => "revised")
+      allow(Time).to receive(:now).and_return(followup_deadline + 3)
+
+      expect(tick(revised)).to include("followup_status" => nil, "followup_version" => "revised")
+    end
+
+    it "フォロー投稿だけで権限が拒否されたら自動再試行を止め、通常の返信処理を続ける" do
+      allow(Time).to receive(:now).and_return(followup_deadline)
+      allow(api).to receive(:get_conversation).with(id:).and_return(waiting)
+      allow(slack).to receive(:replies).with(**reply_request).and_return(page([]))
+      denied = SlackSchedulingClient::AccessDenied.new("missing_scope")
+      expect(slack).to receive(:post_message).with(channel:, thread_ts: root, text: reminder_text,
+                                                   block_id: anything).and_raise(denied)
+
+      blocked = tick(scheduled)
+      expect(blocked).to include("status" => "active", "followup_status" => "access_denied", "followup_delivery" => nil,
+                                 "followup_retry_at" => nil, "followup_at" => deadline_at)
+      expect(blocked.fetch("waiting")).to include(wait)
+      expect(blocked.fetch("followup_version")).not_to eq("scheduled")
+      allow(Time).to receive(:now).and_return(followup_deadline + 61)
+      expect(tick(blocked)).to include("status" => "active", "followup_status" => "access_denied")
+
+      allow(slack).to receive(:replies).with(**reply_request).and_return(page([incoming("1番でお願いします")]))
+      expect(api).to receive(:advance_conversation).with(
+        id:, operation: hash_including("action" => "receive_reply", "selected_position" => 1, "message_id" => reply_ts)
+      ).and_return(waiting.merge("status" => "booking_pending", "reply" => { "message_id" => reply_ts }))
+      expect(tick(blocked)).to include("last_reply_ts" => reply_ts, "followup_status" => nil)
+    end
+
+    it "Botの認証を確認できない場合は返信履歴の最新状態を未確認とする" do
+      denied = SlackSchedulingClient::AccessDenied.new("invalid_auth")
+      allow(slack).to receive(:auth_test).and_raise(denied)
+      last_checked = wait.merge("checked_at" => (followup_deadline - 2).iso8601)
+      state = scheduled.merge("waiting" => last_checked)
+
+      expect(tick(state)).to include("status" => "needs_attention", "notice" => "slack_access_denied",
+                                     "waiting" => last_checked, "followup_unchecked" => true,
+                                     "followup_at" => deadline_at)
+    end
+
+    it "応答が切れたフォローは元のBotと操作IDの投稿1件を照合して送信済みにする" do
+      allow(Time).to receive(:now).and_return(followup_deadline)
+      allow(api).to receive(:get_conversation).with(id:).and_return(waiting)
+      allow(slack).to receive(:replies).with(**reply_request).and_return(page([]))
+      expect(slack).to receive(:post_message).with(channel:, thread_ts: root, text: reminder_text,
+                                                   block_id: anything).and_raise(SlackSchedulingClient::RequestError)
+      attempt = tick(scheduled)
+      marker = attempt.dig("followup_delivery", "operation_id")
+      message = incoming(reminder_text, message_ts: reminder_ts, user: "UBOT1", bot_id: "BAPP1",
+                                        blocks: [{ "block_id" => marker }])
+      allow(slack).to receive(:replies).with(**reply_request).and_return(page([message]))
+
+      expect(attempt).to include("followup_status" => "posting")
+      expect(tick(attempt)).to include("followup_status" => "sent", "followup_delivery" => nil)
+    end
+
+    it "操作IDが同じでも別のBotしか見つからなければ不明として再送を止める" do
+      allow(Time).to receive(:now).and_return(followup_deadline)
+      allow(api).to receive(:get_conversation).with(id:).and_return(waiting)
+      marker = "followup-1"
+      message = incoming(reminder_text, message_ts: reminder_ts, user: "UOTHER", bot_id: "BOTHER",
+                                        blocks: [{ "block_id" => marker }])
+      allow(slack).to receive(:replies).with(**reply_request).and_return(page([message]))
+      expect(slack).not_to receive(:post_message)
+      attempt = scheduled.merge("followup_status" => "posting", "followup_delivery" => {
+                                  "message_ts" => root, "operation_id" => marker
+                                })
+
+      unconfirmed = tick(attempt)
+      expect(unconfirmed).to include("status" => "active", "followup_status" => "unconfirmed",
+                                     "followup_delivery" => nil)
+      expect(tick(unconfirmed)).to include("followup_status" => "unconfirmed")
+    end
+
+    it "照合用カーソルが失効しても通常の返信を先に処理する" do
+      allow(Time).to receive(:now).and_return(followup_deadline)
+      allow(api).to receive(:get_conversation).with(id:).and_return(waiting)
+      expect(slack).to receive(:replies).with(**reply_request).and_return(page([incoming("1番でお願いします")]))
+      expect(api).to receive(:advance_conversation).with(
+        id:, operation: hash_including("action" => "receive_reply", "selected_position" => 1, "message_id" => reply_ts)
+      ).and_return(waiting.merge("status" => "booking_pending", "reply" => { "message_id" => reply_ts }))
+      expect(slack).to receive(:replies).with(**reply_request(cursor: "expired"))
+                                        .and_raise(SlackSchedulingClient::InvalidCursor)
+      attempt = { "message_ts" => root, "operation_id" => "followup-1", "cursors" => ["expired"] }
+      state = scheduled.merge("followup_status" => "posting", "followup_delivery" => attempt)
+
+      expect(tick(state)).to include("status" => "active", "last_reply_ts" => reply_ts, "followup_at" => nil,
+                                     "waiting" => nil, "followup_delivery" => nil)
+    end
+
+    context "前のフォローを照合する巡回" do
+      let(:counteroffer) { waiting.merge("version" => 7, "offer" => { "message_id" => followup, "slots" => slots }) }
+      let(:earlier_marker) { "previous-followup" }
+      let(:earlier_post) do
+        blocks = [{ "block_id" => earlier_marker }]
+        incoming(reminder_text, message_ts: reply_ts, user: "UBOT1", bot_id: "BAPP1", blocks:)
+      end
+      let(:state_with_prior_attempt) do
+        current_wait = { "kind" => "counteroffer", "message_ts" => followup }
+        earlier_attempt = { "message_ts" => root, "operation_id" => earlier_marker }
+        scheduled.merge("offer_ts" => followup, "after_ts" => followup, "reply_tracking_offer_ts" => followup,
+                        "offer_offset" => 2, "followup_wait" => current_wait, "followup_delivery" => earlier_attempt,
+                        "followup_status" => nil)
+      end
+
+      before do
+        allow(Time).to receive(:now).and_return(followup_deadline)
+        expect(api).to receive(:get_conversation).with(id:).ordered.and_return(counteroffer)
+        expect(slack).to receive(:replies).with(**reply_request(oldest: followup)).ordered.and_return(page([]))
+      end
+
+      it "新しいフォローを見送り、次回も返信がなければ送る" do
+        expect(slack).to receive(:replies).with(**reply_request).ordered.and_return(page([earlier_post]))
+        observed = tick(state_with_prior_attempt)
+        expect(observed).to include("followup_status" => nil, "followup_delivery" => nil, "followup_at" => deadline_at)
+
+        allow(Time).to receive(:now).and_return(followup_deadline + 1)
+        expect(api).to receive(:get_conversation).with(id:).ordered.and_return(counteroffer)
+        expect(slack).to receive(:replies).with(**reply_request(oldest: followup)).ordered.and_return(page([]))
+        expect(api).to receive(:get_conversation).with(id:).ordered.and_return(counteroffer)
+        expect(slack).to receive(:post_message).with(channel:, thread_ts: root, text: reminder_text,
+                                                     block_id: anything).ordered.and_return(reminder_ts)
+        expect(tick(observed)).to include("followup_status" => "sent")
+      end
+
+      it "照合時に届いた番号回答を次回の通常履歴で処理し、新しいフォローは送らない" do
+        choice = incoming("3番でお願いします", message_ts: reminder_ts)
+        expect(slack).to receive(:replies).with(**reply_request).ordered.and_return(page([earlier_post, choice]))
+        expect(slack).not_to receive(:post_message)
+        observed = tick(state_with_prior_attempt)
+        expect(observed).to include("followup_status" => nil, "followup_delivery" => nil, "followup_at" => deadline_at)
+
+        allow(Time).to receive(:now).and_return(followup_deadline + 2)
+        expect(api).to receive(:get_conversation).with(id:).ordered.and_return(counteroffer)
+        expect(slack).to receive(:replies).with(**reply_request(oldest: followup)).ordered.and_return(page([choice]))
+        accepted = counteroffer.merge("status" => "booking_pending", "reply" => { "message_id" => reminder_ts })
+        expect(api).to receive(:advance_conversation).with(
+          id:, operation: hash_including("action" => "receive_reply", "selected_position" => 1,
+                                         "message_id" => reminder_ts)
+        ).ordered.and_return(accepted)
+        expect(tick(observed)).to include("last_reply_ts" => reminder_ts, "waiting" => nil, "followup_at" => nil)
+      end
+    end
+
+    it "フォローの照合が次のページへ進むたびに連続した429の回数を数え直す" do
+      allow(Time).to receive(:now).and_return(followup_deadline)
+      allow(api).to receive(:get_conversation).with(id:).and_return(waiting)
+      allow(slack).to receive(:replies).with(**reply_request).and_return(page([]))
+      marker = "followup-1"
+      attempt = { "message_ts" => root, "operation_id" => marker, "cursors" => ["page2"] }
+      state = scheduled.merge("followup_status" => "posting", "followup_delivery" => attempt)
+      limited = SlackSchedulingClient::RateLimited.new("1")
+      expect(slack).to receive(:replies).with(**reply_request(cursor: "page2")).and_raise(limited)
+      expect { tick(state) }.to raise_error(SlackSchedulingClient::RateLimited)
+
+      allow(Time).to receive(:now).and_return(followup_deadline + 1)
+      matching = incoming(reminder_text, message_ts: reminder_ts, user: "UBOT1", bot_id: "BAPP1",
+                                         blocks: [{ "block_id" => marker }])
+      expect(slack).to receive(:replies).with(**reply_request(cursor: "page2"))
+                                        .and_return(page([matching], cursor: "page3"))
+      expect(slack).to receive(:replies).with(**reply_request(cursor: "page3")).and_raise(limited)
+      expect { tick(saved.last) }.to raise_error(SlackSchedulingClient::RateLimited)
+      expect(saved.last).to include("followup_status" => "posting")
+
+      allow(Time).to receive(:now).and_return(followup_deadline + 2)
+      expect(slack).to receive(:replies).with(**reply_request(cursor: "page3")).and_return(page([]))
+      expect(tick(saved.last)).to include("followup_status" => "sent", "followup_delivery" => nil)
     end
   end
 
@@ -328,7 +677,9 @@ RSpec.describe SlackSchedulingWorkflow do
                   incoming("1番", bot_id: "BAPP2"), incoming("1番", channel: "DOTHER")]
       expect(slack).to receive(:replies).with(**reply_request).and_return(page(messages))
 
-      expect(tick(waiting_state)).to eq(waiting_state)
+      state = tick(waiting_state)
+      expect(state).to include(waiting_state)
+      expect(state.fetch("waiting")).to include("kind" => "initial_offer", "message_ts" => root)
     end
 
     it "編集済み返信が単独でも聞き返す" do
@@ -517,6 +868,57 @@ RSpec.describe SlackSchedulingWorkflow do
       tick(after)
     end
 
+    context "番号回答後の本文なし添付" do
+      let(:choice) { incoming("1番でお願いします") }
+      let(:attachment) { incoming("", message_ts: followup, files: [{ "id" => "FFILE" }]) }
+      let(:clarification_ts) { "1796126403.000001" }
+
+      before do
+        allow(api).to receive(:get_conversation).with(id:).and_return(waiting)
+      end
+
+      it "同じページで確認したら予約せず両方をまとめて聞き返す" do
+        expect(slack).to receive(:replies).with(**reply_request).and_return(page([choice, attachment]))
+        expect(slack).to receive(:post_message).with(channel:, thread_ts: root, block_id: anything,
+                                                     text: a_string_including("1通にまとめて"))
+                                               .and_return(clarification_ts)
+
+        expect(tick(waiting_state)).to include("last_reply_ts" => followup, "clarification_ts" => clarification_ts)
+      end
+
+      it "別ページで確認した添付を回数制限による中断後も追送として扱う" do
+        expect(slack).to receive(:replies).with(**reply_request).and_return(page([choice], cursor: "page2"))
+        expect(slack).to receive(:replies).with(**reply_request(cursor: "page2"))
+                                          .and_return(page([attachment], cursor: "page3"))
+        third = reply_request(cursor: "page3")
+        expect(slack).to receive(:replies).with(**third).and_raise(SlackSchedulingClient::RateLimited.new("1"))
+        expect { tick(waiting_state) }.to raise_error(SlackSchedulingClient::RateLimited)
+
+        expect(slack).to receive(:replies).with(**third).and_return(page([]))
+        expect(slack).to receive(:replies).with(**reply_request(oldest: followup)).and_return(page([]))
+        expect(slack).to receive(:post_message).with(channel:, thread_ts: root, block_id: anything,
+                                                     text: a_string_including("1通にまとめて"))
+                                               .and_return(clarification_ts)
+
+        expect(tick(saved.last)).to include("last_reply_ts" => followup, "clarification_ts" => clarification_ts,
+                                            "message_scan" => nil)
+      end
+    end
+
+    it "先の本文なし添付と次ページの番号回答は、番号回答を1件だけ処理する" do
+      expect(api).to receive(:get_conversation).with(id:).and_return(waiting)
+      file = incoming("", files: [{ "id" => "FFILE" }])
+      choice = incoming("1番でお願いします", message_ts: followup)
+      expect(slack).to receive(:replies).with(**reply_request).and_return(page([file], cursor: "page2"))
+      expect(slack).to receive(:replies).with(**reply_request(cursor: "page2")).and_return(page([choice]))
+      accepted = waiting.merge("status" => "booking_pending", "reply" => { "message_id" => followup })
+      expect(api).to receive(:advance_conversation).with(
+        id:, operation: hash_including("action" => "receive_reply", "selected_position" => 1, "message_id" => followup)
+      ).and_return(accepted)
+
+      expect(tick(waiting_state)).to include("last_reply_ts" => followup, "reply_observations" => { followup => nil })
+    end
+
     it "予約結果を照会し、元の依頼の未試行を確認できた場合だけ予約を再開する" do
       unknown = waiting.merge("status" => "booking_pending", "version" => 5, "booking" => { "status" => "unknown" },
                               "reply" => { "message_id" => reply_ts, "selected_position" => 1, "in_reply_to" => root })
@@ -524,13 +926,66 @@ RSpec.describe SlackSchedulingWorkflow do
       expect(api).to receive(:get_conversation).with(id:).and_return(unknown)
       expect(api).to receive(:advance_conversation).with(id:, operation: hash_including("action" => "lookup_booking"))
                                                    .ordered.and_return(no_record.merge("applied" => true))
+      file = incoming("", message_ts: followup, files: [{ "id" => "FFILE" }])
+      ignored = [file.merge("user" => "UOTHER"), file.merge("bot_id" => "BAPP2"), file.merge("thread_ts" => followup)]
       expect(slack).to receive(:replies).with(**reply_request(oldest: reply_ts, inclusive: true)).ordered
-                                        .and_return(page([incoming("1番でお願いします")]))
+                                        .and_return(page([incoming("1番でお願いします"), *ignored]))
       expect(api).to receive(:advance_conversation).with(id:, operation: hash_including("action" => "resume_booking"))
                                                    .ordered.and_return(no_record.merge("status" => "confirmed",
                                                                                        "applied" => true))
 
       tick(waiting_state)
+    end
+
+    context "未試行の予約で候補番号の合意を再確認するとき" do
+      let(:pending) do
+        selection = { "message_id" => reply_ts, "selected_position" => 1, "in_reply_to" => root }
+        waiting.merge("status" => "booking_pending", "version" => 5, "booking" => { "status" => "no_record" },
+                      "reply" => selection)
+      end
+
+      before do
+        expect(api).to receive(:get_conversation).with(id:).and_return(pending)
+        expect(api).to receive(:advance_conversation).with(id:, operation: hash_including("action" => "lookup_booking"))
+                                                     .and_return(pending)
+      end
+
+      { "file_share形式" => { subtype: "file_share" }, "subtype省略形式" => {} }.each do |format, attributes|
+        it "#{format}の本文なし添付が合意後に届いたら、予約を再開せず聞き返す" do
+          original = incoming("1番でお願いします")
+          attachment = incoming("", message_ts: followup, files: [{ "id" => "FFILE" }], **attributes)
+          expect(slack).to receive(:replies).with(**reply_request(oldest: reply_ts, inclusive: true))
+                                            .and_return(page([original, attachment]))
+          changed = { "message_id" => followup, "reply_kind" => "clarification" }
+          expect(api).to receive(:advance_conversation).with(
+            id:, operation: hash_including("action" => "supersede_reply", "reply_kind" => "clarification",
+                                           "in_reply_to" => root, "message_id" => followup)
+          ).and_return(waiting.merge("version" => 6, "reply" => changed))
+          expect(slack).to receive(:post_message).with(channel:, thread_ts: root, block_id: anything,
+                                                       text: SlackSchedulingReply.clarification)
+                                                 .and_return("1796126403.000001")
+
+          expect(tick(waiting_state)).to include("last_reply_ts" => followup, "status" => "active")
+        end
+
+        it "#{format}の合意投稿から本文だけ削除されたら編集として聞き返す" do
+          edited = { "ts" => followup, "user" => peer }
+          original = incoming("", edited:, files: [{ "id" => "FFILE" }], **attributes)
+          expect(slack).to receive(:replies).with(**reply_request(oldest: reply_ts, inclusive: true))
+                                            .and_return(page([original]))
+          changed = { "message_id" => reply_ts, "reply_kind" => "clarification" }
+          expect(api).to receive(:advance_conversation).with(
+            id:, operation: hash_including("action" => "supersede_reply", "reply_kind" => "clarification",
+                                           "in_reply_to" => root, "message_id" => reply_ts)
+          ).and_return(waiting.merge("version" => 6, "reply" => changed))
+          expect(slack).to receive(:post_message).with(channel:, thread_ts: root, block_id: anything,
+                                                       text: SlackSchedulingReply.clarification)
+                                                 .and_return("1796126403.000001")
+
+          expect(tick(waiting_state)).to include("last_reply_ts" => reply_ts, "status" => "active",
+                                                 "reply_observations" => { reply_ts => followup })
+        end
+      end
     end
 
     it "保存済みの合意自体が編集された場合は未試行の予約を取り下げ、確認を求める" do

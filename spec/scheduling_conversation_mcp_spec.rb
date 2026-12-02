@@ -45,6 +45,17 @@ RSpec.describe SchedulingConversationMcp do
     expect(result.values_at(:isError, :structuredContent)).to eq([true, nil])
   end
 
+  it "Slack の案件を停止したときに行き違いでフォローが届く可能性を案内する" do
+    operation = { action: "stop", operation_id: "stop-1", expected_version: 4 }
+    stopped = waiting.merge("status" => "closed", "close_reason" => "stopped", "version" => 5, "applied" => true)
+    allow(client).to receive(:advance_conversation).with(id:, operation:).and_return(
+      stopped.merge("account" => "slack:TTEAM:UBOT", "peer" => "UPEER"), stopped
+    )
+
+    expect(instruction(advance("stop"))).to include("停止の完了後に1通届く")
+    expect(advance("stop").fetch(:content).size).to eq(1)
+  end
+
   it "開始時の相手と会議条件が一致した会話 ID を返す" do
     allow(client).to receive(:start_conversation).with(initial).and_return(record)
     result = call("start", initial)

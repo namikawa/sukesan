@@ -7,6 +7,8 @@ RSpec.describe SchedulingAvailabilityClient do
   let(:client) { described_class.new(env: { "SUKESAN_MCP_KEY_FILE" => @key_path }) }
   let(:id) { "conversation_#{'a' * 64}" }
   let(:actions_url) { "http://127.0.0.1:3000/api/v1/scheduling/conversations/#{id}/actions" }
+  let(:followup_url) { "http://127.0.0.1:3000/api/v1/scheduling/conversations/followup_cases" }
+  let(:account) { "slack:TTEAM:UBOT" }
 
   around do |example|
     Tempfile.create("sukesan-client-key") do |file|
@@ -18,6 +20,39 @@ RSpec.describe SchedulingAvailabilityClient do
   end
 
   def receive_reply = client.advance_conversation(id:, operation: { action: "receive_reply" })
+
+  it "専用キーで Slack 案件の必要項目を一括照会する" do
+    record = { "id" => id, "account" => account, "peer" => "UPEER", "status" => "awaiting_reply", "title" => "相談",
+               "thread_id" => "thread", "offer_message_id" => "offer" }
+    stub_request(:post, followup_url).with(
+      body: { account:, ids: [id] }.to_json,
+      headers: { "Authorization" => "Bearer #{'f' * 64}", "Content-Type" => "application/json" }
+    ).to_return(status: 200, body: { cases: [record.merge("private" => "詳細")] }.to_json)
+
+    expect(client.followup_cases(account:, ids: [id])).to eq([record])
+  end
+
+  it "空の照会を送信して認証し、失敗を空の配列にしない" do
+    stub_request(:post, followup_url).with(body: { account:, ids: [] }.to_json).to_return(
+      { status: 200, body: { cases: [] }.to_json }, { status: 401, body: "詳細" }
+    )
+
+    expect(client.followup_cases(account:, ids: [])).to eq([])
+    expect { client.followup_cases(account:, ids: []) }.to raise_error(described_class::ConversationHTTPError, "401")
+  end
+
+  it "壊れた応答や指定した案件と Bot に一致しない応答を拒否する" do
+    other_id = "conversation_#{'b' * 64}"
+    valid = { id:, account:, status: "started", peer: "UPEER", title: "相談" }
+    bad_cases = [[valid.merge(account: "slack:TTEAM:UOTHER")], [valid.merge(id: "conversation_#{'c' * 64}")],
+                 [valid.except(:title)], [valid.except(:peer)], [valid.except(:status)], [valid, valid],
+                 [valid.merge(thread_id: {})]]
+    ["{", "{}", *bad_cases.map { |cases| { cases: }.to_json }].each do |body|
+      stub_request(:post, followup_url).to_return(status: 200, body:)
+
+      expect { client.followup_cases(account:, ids: [id, other_id]) }.to raise_error(described_class::RequestError)
+    end
+  end
 
   it "確定委任がない 409 応答の識別子を保持し、例外文には HTTP ステータスだけを含める" do
     body = { error: { code: "booking_not_delegated", message: "private details" } }.to_json

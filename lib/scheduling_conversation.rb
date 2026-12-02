@@ -15,6 +15,7 @@ class SchedulingConversation # rubocop:disable Metrics/ClassLength
   REPLY_FIELDS = %w[message_id in_reply_to selected_position windows reply_kind].freeze
   OFFER_STATES = %w[started offer_ready needs_offer].freeze
   SEND_STATES = %w[offer_sending confirmation_sending].freeze
+  SLACK_ACCOUNT_PATTERN = /\Aslack:T[A-Z0-9]+:[UW][A-Z0-9]+\z/
   PERIOD_FIELDS = %w[start_date end_date].freeze
   PUBLIC_FIELDS = (%w[id status version account peer requester_name title duration_minutes thread_id reply booking
                       send_operation_id confirmation_message_id close_reason search_windows approval] + PERIOD_FIELDS)
@@ -39,6 +40,18 @@ class SchedulingConversation # rubocop:disable Metrics/ClassLength
 
   def self.fetch(key_id:, id:)
     with_store { SchedulingConversationStore.fetch(key_id:, id:) } || raise(NotFound)
+  end
+
+  def self.followup_cases(key_id:, account:, ids:)
+    with_store do
+      ids.filter_map do |id|
+        record = SchedulingConversationStore.fetch(key_id:, id:)
+        next unless record && record["account"] == account
+
+        record.slice("id", "account", "peer", "title", "status", "thread_id")
+              .merge("offer_message_id" => record.dig("offer", "message_id"))
+      end
+    end
   end
 
   def self.resolve(key_id:, input:)

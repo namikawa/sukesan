@@ -1,48 +1,24 @@
 # frozen_string_literal: true
 
-require_relative "scheduling_conversation_mcp_schemas"
-require_relative "slack_scheduling_client"
+require_relative "slack_scheduling_mcp_schemas"
+require_relative "slack_scheduling_worker"
 
 class SlackSchedulingMcp
-  SCHEMAS = SchedulingConversationMcpSchemas
-  PEER = SchedulingMcpSchemas::SINGLE_LINE.merge(
-    type: "string", pattern: "^[UW][A-Z0-9]+$", maxLength: 512,
-    description: "相手のプロフィールから取得した Slack メンバー ID。"
-  ).freeze
-  START_INPUT = SCHEMAS.input(
-    SCHEMAS::DETAILS.except(:account, :peer).merge(
-      operation_id: SCHEMAS::OPERATION_ID, peer: PEER,
-      start_date: SchedulingMcpSchemas::DATE, end_date: SchedulingMcpSchemas::DATE
-    )
-  )
-  STATUS_INPUT = SCHEMAS.input({ id: SCHEMAS::ID })
-  STATUSES = %w[active needs_attention completed closed].freeze
-  NOTICES = %w[booking_conflict booking_not_delegated booking_reply_unverified booking_unavailable booking_unconfirmed
-               conversation_conflict conversation_mismatch delivery_conflict delivery_unconfirmed invalid_dm
-               no_available_slot owner_approval_required period_partially_searched
-               reply_edit_unverified request_unverifiable scheduling_api_rejected slack_access_denied
-               slack_account_changed slack_history_cursor_expired slack_history_incomplete
-               untracked_offer untracked_state untracked_thread].freeze
-  APPROVAL_PATH = SchedulingMcpSchemas::SINGLE_LINE.merge(
-    type: "string",
-    pattern: "^/admin/scheduling/conversations/#{SchedulingAvailabilityClient::CONVERSATION_ID_PATTERN}/approval$"
-  ).freeze
-  APPROVAL = SCHEMAS.object(SchedulingMcpSchemas::SLOT.merge(path: APPROVAL_PATH)).freeze
-  OUTPUT = MCP::Tool::OutputSchema.new(
-    **SCHEMAS.object({ id: SCHEMAS::ID, status: { enum: STATUSES }, notice: { enum: NOTICES }, approval: APPROVAL },
-                     required: %i[id status])
-  )
+  SCHEMAS = SlackSchedulingMcpSchemas
 
   INPUT_ERROR = "Slack の日程調整に必要な引数を確認してください。"
   START_UNCONFIRMED = "Slack の日程調整の受付を確認できませんでした。設定を確認し、同じ operation_id と同じ内容で再試行してください。"
   STATUS_UNCONFIRMED = "Slack の日程調整の状態を確認できませんでした。受付時の案件 ID とワーカーの設定を確認してください。"
+  LIST_UNCONFIRMED = "Slack の返信待ちを確認できませんでした。専用キーと Slack Bot の設定を確認してください。"
+  UPDATE_UNCONFIRMED = "期限の更新結果を確認できませんでした。案件を再照会してください。"
+  UPDATE_CONFLICT = "期限を更新できませんでした。案件を再照会してください。"
 
   def initialize(worker_factory: nil)
-    @worker_factory = worker_factory || method(:configured_worker)
+    @worker_factory = worker_factory || SlackSchedulingWorker.method(:from_env)
   end
 
   def tools
-    [start_tool, status_tool]
+    [start_tool, status_tool, list_tool, update_tool]
   end
 
   private
@@ -52,47 +28,81 @@ class SlackSchedulingMcp
       カレンダー所有者から、Slack の相手1人・件名・所要時間・検索期間を指定して手配を任されたときに受け付けます。
       相手はプロフィールで確認した Slack メンバー ID を指定します。検索期間の開始日と終了日を含みます。
       受付後はワーカーが相手に候補を案内します。再試行では同じ operation_id と同じ内容を使います。
+      所有者が初回の候補へのフォロー期限を指定したときは、時差付きの followup_at を渡します。
     DESCRIPTION
-    define_tool("start_slack_scheduling", START_INPUT, description:, read_only: false, handler: method(:start))
+    define_tool("start_slack_scheduling", SCHEMAS::START_INPUT, SCHEMAS::START_OUTPUT,
+                description:, read_only: false, handler: method(:start))
   end
 
   def status_tool
     description = "受付時の案件 ID を指定し、Slack での日程調整の進行状況を照会します。" \
-                  "所有者の承認が必要な場合は、対象の日時と管理画面の相対パスを返します。"
-    define_tool("get_slack_scheduling_status", STATUS_INPUT, description:, read_only: true, handler: method(:status))
+                  "返信待ちや初回投稿待ちの状況を返します。承認が必要な場合は対象日時と管理画面の相対パスを返します。"
+    define_tool("get_slack_scheduling_status", SCHEMAS::STATUS_INPUT, SCHEMAS::DETAIL_OUTPUT,
+                description:, read_only: true, handler: method(:status))
   end
 
-  def define_tool(name, input_schema, description:, read_only:, handler:)
+  def list_tool
+    description = "現在その Slack Bot が相手の返信を待っている案件を一覧します。" \
+                  "incomplete が true の場合は、返信の有無を確認できていない案件があります。"
+    define_tool("list_slack_scheduling_waits", SCHEMAS::LIST_INPUT, SCHEMAS::LIST_OUTPUT,
+                description:, read_only: true, handler: method(:waiting_cases))
+  end
+
+  def update_tool
+    description = "所有者が明示した期限を設定・変更・解除します。直近の照会で得た案件 ID と version を指定します。" \
+                  "followup_at は時差付きの期限を渡し、解除には null を指定します。"
+    define_tool("set_slack_scheduling_followup", SCHEMAS::UPDATE_INPUT, SCHEMAS::DETAIL_OUTPUT,
+                description:, read_only: false, handler: method(:update_followup))
+  end
+
+  def define_tool(name, input_schema, output_schema, description:, read_only:, handler:)
     MCP::Tool.define(
-      name:, description:, input_schema:, output_schema: OUTPUT,
+      name:, description:, input_schema:, output_schema:,
       annotations: { read_only_hint: read_only, destructive_hint: false, open_world_hint: !read_only }
     ) { |arguments = {}| handler.call(arguments) }
   end
 
   def start(arguments)
-    invoke(arguments, START_INPUT, START_UNCONFIRMED) do
+    invoke(arguments, SCHEMAS::START_INPUT, SCHEMAS::START_OUTPUT, START_UNCONFIRMED) do
       validate_start!(arguments)
-      @worker_factory.call.start(**arguments)
+      project_summary(@worker_factory.call.start(**arguments.compact))
     end
   end
 
   def status(arguments)
-    invoke(arguments, STATUS_INPUT, STATUS_UNCONFIRMED) do
+    invoke(arguments, SCHEMAS::STATUS_INPUT, SCHEMAS::DETAIL_OUTPUT, STATUS_UNCONFIRMED) do
       id = arguments.fetch(:id)
-      result = @worker_factory.call.status(id:)
-      result if result.is_a?(Hash) && result["id"] == id
+      project_detail(@worker_factory.call.followup_detail(id:), id:)
     end
   end
 
-  def invoke(arguments, schema, unconfirmed)
-    schema.validate_arguments(arguments)
-    result = project(yield)
-    OUTPUT.validate_result(result)
+  def waiting_cases(arguments)
+    invoke(arguments, SCHEMAS::LIST_INPUT, SCHEMAS::LIST_OUTPUT, LIST_UNCONFIRMED) do
+      state = @worker_factory.call.waiting_cases
+      { "cases" => state.fetch("cases").map { |row| project_detail(row) }, "incomplete" => state.fetch("incomplete") }
+    end
+  end
+
+  def update_followup(arguments)
+    invoke(arguments, SCHEMAS::UPDATE_INPUT, SCHEMAS::DETAIL_OUTPUT, UPDATE_UNCONFIRMED) do
+      project_detail(@worker_factory.call.set_followup(**arguments), id: arguments.fetch(:id))
+    end
+  end
+
+  def invoke(arguments, input_schema, output_schema, unconfirmed)
+    input_schema.validate_arguments(arguments)
+    validate_followup_at!(arguments[:followup_at])
+    result = yield
+    output_schema.validate_result(result)
     MCP::Tool::Response.new([{ type: "text", text: JSON.generate(result) }], structured_content: result)
   rescue MCP::Tool::InputSchema::ValidationError
     error(INPUT_ERROR)
   rescue SlackSchedulingClient::AccessDenied
     error(SlackSchedulingClient::ACCESS_DENIED)
+  rescue SlackSchedulingWorker::FollowupConflict
+    error(UPDATE_CONFLICT)
+  rescue SlackSchedulingWorker::PastFollowupDeadline
+    error(SlackSchedulingWorker::Followup::PAST_DEADLINE)
   rescue StandardError
     # 連携先の応答や file/hook 由来の例外文には機密情報が入り得る。
     error(unconfirmed)
@@ -111,10 +121,16 @@ class SlackSchedulingMcp
 
   def valid_name?(name) = !name.strip.empty? && !/\p{Cntrl}/.match?(name)
 
-  def project(state)
+  def validate_followup_at!(value)
+    SchedulingTimeWindows.parse_timestamp(value) unless value.nil?
+  rescue ArgumentError
+    raise MCP::Tool::InputSchema::ValidationError, cause: nil
+  end
+
+  def project_summary(state)
     result = state.slice("id", "status")
     notice = state["notice"]
-    result["notice"] = notice if NOTICES.include?(notice)
+    result["notice"] = notice if SCHEMAS::NOTICES.include?(notice)
     approval = state["approval"]
     if notice == "owner_approval_required" && approval.is_a?(Hash) && approval.key?("path")
       result["approval"] = approval.slice("starts_at", "ends_at", "path")
@@ -122,10 +138,10 @@ class SlackSchedulingMcp
     result
   end
 
-  def configured_worker
-    require_relative "slack_scheduling_worker"
+  def project_detail(state, id: nil)
+    raise ArgumentError if id && state.fetch("id") != id
 
-    SlackSchedulingWorker.from_env
+    project_summary(state).merge(state.slice(*SCHEMAS::DETAIL_FIELDS.keys.map(&:to_s)))
   end
 
   def error(message)

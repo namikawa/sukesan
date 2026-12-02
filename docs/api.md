@@ -136,7 +136,7 @@ Authorization: Bearer 0123456789abcdef...（64 文字）
 | 参照・書き込みキーの POST | 追加で 10 回 / 60 秒 | API キーのシステム名ごと |
 | 日程調整専用キーの予約・会話の開始・会話の進行操作 | 追加で 10 回 / 60 秒 | 発行した専用キーごと |
 
-- 数え方は 60 秒のスライディングウィンドウです。GET、希望時間帯の POST 検索、返信から会話を特定する POST は、参照・書き込み共通の枠だけを消費します。
+- 数え方は 60 秒のスライディングウィンドウです。GET、希望時間帯の POST 検索、返信から会話を特定する POST、Slack 案件を一括照会する POST は、参照・書き込み共通の枠だけを消費します。
 - IP ではなくキー単位で数えるため、キーを分けると枠も分かれます。
 - 超過は 429 `rate_limited`。`Retry-After` は付かないため、60 秒待って再試行してください。
 - カウンタはプロセス内メモリに保持します（再起動でリセット）。
@@ -265,6 +265,7 @@ active/held + 時間経過 → expired
 | POST | [`/api/v1/scheduling/conversations`](scheduling-conversations.md) | 日程調整専用 | 所有者が任せた相手との調整を開始 |
 | GET | [`/api/v1/scheduling/conversations/:id`](scheduling-conversations.md) | 日程調整専用 | 会話の状況と提示した候補を照会 |
 | POST | [`/api/v1/scheduling/conversations/resolve`](scheduling-conversations.md) | 日程調整専用 | 窓口から届いた返信の情報で会話を特定 |
+| POST | [`/api/v1/scheduling/conversations/followup_cases`](#post-apiv1schedulingconversationsfollowup_cases) | 日程調整専用 | 指定の Slack Bot の案件を最大 10 件まとめて照会 |
 | POST | [`/api/v1/scheduling/conversations/:id/actions`](scheduling-conversations.md) | 日程調整専用 | 提示・送信・返信に基づく予約・結果照会を進める |
 | GET | [`/api/v1/tickets`](#get-apiv1tickets) | read | チケット一覧（`status` / `page` / `per` で絞り込み） |
 | GET | [`/api/v1/tickets/:id`](#get-apiv1ticketsid) | read | チケット 1 件（write かつ未使用ならワンタイム URL も返す） |
@@ -478,6 +479,19 @@ active/held + 時間経過 → expired
 先行する予約の結果が未確認だった間に、有効な依頼 ID に予約の試行がまだ記録されていなければ、その ID で同じ内容を送ったときに元の試行に結び付けます。照合にはキー・Google 連携・所要時間・正規化した依頼内容を使います。元の枠全体が今回の検索の日付範囲と希望時間帯（指定した場合）に収まれば、元の依頼が先に確定していてもその結果を返します。範囲外なら新しい ID の予約・結果照会で `original_outside_search` を返します。元の予約が確定してから行った検索は、通常どおり別の依頼として扱います。
 
 新しい ID には元の試行と同じ有効期限を適用します。同じ内容を初めて送る時点で元の試行の記録から 30 日が経過していれば、その予約 POST と以後の結果照会は 404 `not_found` です。初回の予約 POST で、旧形式の記録から元の試行の日時を確認できない場合は `unknown` を返します。
+
+### POST /api/v1/scheduling/conversations/followup_cases
+
+日程調整専用キーで、指定した Slack Bot の案件を一括照会します。Slack の認証結果から得た `team_id` と `user_id` を `account` に指定してください。
+
+| 名前 | 型 | 必須 | 制約 |
+|---|---|---|---|
+| `account` | 文字列 | 必須 | `slack:<team_id>:<user_id>` 形式 |
+| `ids` | 文字列の配列 | 必須 | 0〜10 件。各 ID は `conversation_` に続く 64 桁の小文字の16進数 |
+
+HTTP 200 で `cases` 配列を返します。各要素は `id`、`account`、`peer`（相手の Slack ユーザー ID）、`title`、`status`、記録があれば `thread_id` と `offer_message_id` を含みます。投稿前など、記録のない項目は `null` または省略になります。
+
+認証したキーの発行 ID と Bot がともに一致する案件を、入力順に重複を除いて返します。該当しない ID は配列に含まれません。`ids` が空でも認証を行い、有効なキーで結果が0件の場合は `{"cases":[]}` を返します。キーの失効や読み取りの失敗は HTTP エラーで返します。
 
 ### GET /api/v1/tickets
 
