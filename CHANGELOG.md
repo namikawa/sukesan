@@ -1,15 +1,17 @@
 # 変更履歴
 
-## [未リリース]
+## [1.3.0] - 2026-12-04
 
 ### 追加
 
 - Slack の日程調整で返信待ちの案件を一覧できる。案件の開始時や候補の提示後に期限を指定すると、未返信の場合に同じ DM スレッドへ一度だけ連絡する。[期限の指定と解除](docs/slack-scheduling.md#返信待ちの確認とフォロー)
-- Slack で確定を知らせた予約について、秘書が同じスレッドに届いた相手の明確な取消、または新しい日時への合意を委任範囲内で手配する。結果は相手のDMと所有者のSlackに届き、委任期間外の手配や判断が難しい依頼は管理画面で確認できる。[確定後の依頼の確認](docs/slack-scheduling.md#確定後の依頼を確認する)
+- Slack で確定を知らせた予約について、秘書が同じスレッドに届いた相手の明確な取消、または新しい日時への合意を委任範囲内で手配する。結果は相手の DM と所有者の Slack に届き、委任期間外の手配や判断が難しい依頼は管理画面で確認できる。更新前に確定した予約への依頼は、自動では手配せず所有者に相談する。[確定後の依頼の確認](docs/slack-scheduling.md#確定後の依頼を確認する)
 
 ### 変更
 
 - 秘書が確定後の変更・取消の結果を確かめている間（保護中）の予約は、`POST /api/v1/bookings/:id/cancel` で取り消せず 409 `invalid_state` を返す。保護中の時間帯と重なる仮押さえは画面・API とも決定できず、`POST /api/v1/holds/:id/confirm` は 409 `slot_taken`（確かめられないときは 502 `upstream_error`）を返す。
+- 確定後の変更・取消の結果が分からない間は、その予約に結び付いた依頼 ID の結果照会（`GET /api/v1/scheduling/requests/:id`）が `unknown` を返す。ワーカーの照合か、管理画面での結果の記録で解消する。
+- Slack で確定した予約の変更・取消について、結果の確認や連絡が残っているチケットは、保存先の保持期限を過ぎても解決まで残す。
 
 ## [1.2.0] - 2026-12-02
 
@@ -203,6 +205,7 @@
 - Google カレンダー（必須）。Outlook 同期を使う場合は Microsoft のアプリ登録
 - macOS（launchd）/ Linux（systemd）/ Cloud Run（`max-instances 1`）
 
+[1.3.0]: https://github.com/namikawa/sukesan/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/namikawa/sukesan/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/namikawa/sukesan/compare/v1.0.6...v1.1.0
 [1.0.6]: https://github.com/namikawa/sukesan/compare/v1.0.5...v1.0.6
