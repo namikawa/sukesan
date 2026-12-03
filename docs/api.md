@@ -434,7 +434,7 @@ active/held + 時間経過 → expired
 
 ### GET /api/v1/scheduling/requests/:id
 
-元の空き検索で発行した `request_id` をパスの `:id` に入れ、検索時と同じ有効な日程調整専用キーで予約結果を照会します。結果は 200 で、下の[予約結果の表](#日程調整の予約結果)に従います。結果が未確定なら、元の連携先の予定を確認できたときに状態を更新します。この照会による予定の作成や招待の送信は発生しません。
+元の空き検索で発行した `request_id` をパスの `:id` に入れ、検索時と同じ有効な日程調整専用キーで予約結果を照会します。結果は 200 で、下の[予約結果の表](#日程調整の予約結果)に従います。結果が未確定なら、元の連携先の予定を確認できたときに状態を更新します。Slack で確定した予約の変更・取消の結果が分からない間は `unknown` を返し、この照会では更新しません。ワーカーの照合か、管理画面での結果の記録で更新されます。この照会による予定の作成や招待の送信は発生しません。
 
 検索で発行した未使用の依頼 ID の有効期間は 24 時間です。予約の試行を記録した依頼は最初の試行の記録から 30 日間照会できます。自動確定を停止した後も、照会には同じキーと有効期間を使います。無効な形式、存在しない ID、別のキーで発行された ID、期限切れの ID は 404 `not_found` です。
 
@@ -963,6 +963,7 @@ Idempotency-Key: yamada-20260805-1000
 | `conversation_conflict` | 409 | 会話の状態・バージョン・操作 ID または返信元が記録と一致しない | 日程調整の会話の開始・進行 |
 | `booking_not_delegated` | 409 | 現在の委任設定で自動確定または指定の所要時間が許可されていない | 会話からの予約 |
 | `invalid_offer` | 409 | 提示した候補・日時・検索時の Google 連携を確認できないなど、操作の前提を満たさない | 日程調整の会話の進行 |
+| `booking_change_conflict` | 409 | 確定後の変更・取消の現在の状態や、確定投稿・依頼の根拠が要求と一致しない | `POST /api/v1/scheduling/conversations/:id/booking-change` |
 | `rate_limited` | 429 | レート制限超過（60 回/分、書き込みの POST は追加で 10 回/分） | 全エンドポイント |
 | `upstream_error` | 502 | Google API 呼び出しに失敗した、または空きの確認に必要な記録を読み取れない（詳細は応答に出さない） | events / availability / scheduling/availability / bookings / holds |
 | `provider_not_connected` | 503 | Google カレンダーが未連携、またはトークン更新に失敗している | events / availability / scheduling/availability / bookings / holds など連携を必要とする操作 |
@@ -971,6 +972,7 @@ Idempotency-Key: yamada-20260805-1000
 | `cancellation_unconfirmed` | 503 | 取消状態を保存できたか確認できない | `POST /api/v1/bookings/:id/cancel` |
 | `calendar_operation_unconfirmed` | 503 | カレンダー操作の結果を確認できない | 予約の作成・再送・取消、仮押さえの作成・決定・候補削除・取りやめ |
 | `conversation_unavailable` | 503 | 会話の保存・読み取り、または予約状況の確認に失敗した | 日程調整の会話の開始・照会・進行 |
+| `booking_change_unavailable` | 503 | 確定後の変更・取消の保存状態を確認できない | `POST /api/v1/scheduling/conversations/:id/booking-change` |
 
 想定外のサーバエラー（500）だけは JSON エンベロープではなくプレーンテキストを返します。
 
@@ -987,6 +989,7 @@ Idempotency-Key: yamada-20260805-1000
 - 書き込み操作は監査ログに 1 行 JSON で記録します（`ticket_create` / `ticket_revoke` / `booking_created` / `booking_failed` / `booking_cancelled` / `hold_created` / `hold_confirmed` / `hold_deleted` / `hold_cancelled`）。対象はチケットの短縮 ID とキーのシステム名（`via=api:<システム名>`）で、依頼者名・予定名などは記録しません。
 - 日程調整専用 API は、予約試行の結果と、結果照会で初めて確定した結果を `scheduling_booking` として記録します。短縮 ID、キーのシステム名、結果の `status` が記録されます。
 - 会話の開始と実際に反映した進行操作は、監査ログの `scheduling_conversation` に会話 ID・キーのシステム名・操作名・状態を記録します。管理画面での承認は同じログに会話 ID と `action=approve` を記録します。
+- Slack で確定した予約の変更・取消は、ワーカーの操作で手配の状態が変わったときに、監査ログの `scheduling_booking_change` に会話 ID・キーのシステム名・操作名・状態を記録します。管理画面での承認と結果の記録は、同じイベントに会話 ID と操作名を記録します。
 - `SLACK_WEBHOOK_URL` を設定している場合、予約の登録・予約の取消・仮押さえの作成・決定・全取りやめを管理者の Slack へ通知します（文面に「API 経由: `<システム名>`」が付きます）。チケットの発行・無効化と候補の個別削除、冪等キーによるリプレイ応答は通知しません。通知はベストエフォートで、失敗しても操作自体は成功します。
 - 反映先は Google の `primary` カレンダーです。時刻はすべて `APP_TIMEZONE`（既定 `Asia/Tokyo`）で解釈します。
 - 同一枠の二重予約防止は単一インスタンス運用を前提にしたロックで実現しています。レート制限のカウンタもプロセス内メモリです。
