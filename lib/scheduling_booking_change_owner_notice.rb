@@ -62,7 +62,8 @@ module SchedulingBookingChangeOwnerNotice
   def owner_message(change, type)
     id = change.fetch("conversation_id")
     action = BookingChangeLabels::KINDS.fetch(change["kind"])
-    lines = ["Slack 予約の変更・取消", "案件 #{id}", "依頼 #{action}"]
+    lines = ["Slack 予約の変更・取消", "依頼者: #{@ticket['requester']}", "件名: #{@ticket['title']}",
+             "案件 #{id}", "依頼 #{action}"]
     lines.concat(owner_message_slots(change))
     lines << owner_message_state(change, type)
     base_url = ENV.fetch("APP_BASE_URL", "").delete_suffix("/")

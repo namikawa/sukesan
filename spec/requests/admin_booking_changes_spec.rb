@@ -189,6 +189,29 @@ RSpec.describe "管理画面のSlack予約変更・取消" do
     expect(a_request(:patch, /googleapis\.com/)).not_to have_been_made
   end
 
+  context "APP_TRUST_PROXY=true（前段プロキシ 1 段の背後）" do
+    around do |example|
+      ENV["APP_TRUST_PROXY"] = "true"
+      example.run
+    ensure
+      ENV.delete("APP_TRUST_PROXY")
+    end
+
+    it "承認の監査ログに X-Forwarded-For の最後の IP を渡す" do
+      change = seed_change
+      stub_original(change)
+      login_admin!
+      header "X-Forwarded-For", "198.51.100.1, 203.0.113.7"
+      allow(AuditLog).to receive(:record)
+
+      post_action(change, "approve")
+
+      expect(last_response.status).to eq(303)
+      target = "#{change.fetch('conversation_id')} action=approve"
+      expect(AuditLog).to have_received(:record).with(:scheduling_booking_change, ip: "203.0.113.7", target:)
+    end
+  end
+
   it "確認待ちでない案件の承認と、承認待ち案件の結果記録を拒否する" do
     ready = seed_change(label: "ready", status: "ready")
     awaiting = seed_change(label: "awaiting")
@@ -227,11 +250,14 @@ RSpec.describe "管理画面のSlack予約変更・取消" do
     expect(last_response.status).to eq(303)
     follow_redirect!
     expect(last_response.body).to include("カレンダーで確認した結果を記録しました。", "日程変更済み", "送信待ち")
-    expect(last_response.body).not_to include("確認した結果を記録する")
+    expect(last_response.body).to include("依頼者: &amp;を含む依頼者", "件名: &lt;script&gt;alert(1)&lt;/script&gt;")
+    expect(last_response.body).not_to include("確認した結果を記録する", "<script>alert(1)</script>")
     saved = record(change)
     expect(saved).to include("slot_start" => destination.fetch("starts_at"), "slot_end" => destination.fetch("ends_at"))
     expect(saved.fetch("booking_change")).to include("protected" => false, "manual" => true,
                                                      "peer_delivery" => "pending", "owner_delivery" => "pending")
+    text = saved.dig("booking_change", "owner_notices").last.fetch("text")
+    expect(text).to start_with("Slack 予約の変更・取消\n依頼者: #{requester}\n件名: #{title}\n")
     expect(TicketStore.pending_for_availability(now: Time.now)).to be_empty
   end
 

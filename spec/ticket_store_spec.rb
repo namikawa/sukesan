@@ -146,7 +146,7 @@ RSpec.describe TicketStore do
   describe "週ファイルの掃除（発行時）" do
     def bucket_path(time) = File.join(ENV.fetch("TICKETS_DIR"), "tickets-#{time.strftime('%G-W%V')}.json")
 
-    it "読めない古い週を保持しても、当週の発行と他の古い週の整理が成功する" do
+    it "当週の発行時に、破損した古い週と残すチケットがない古い週を削除する" do
       old = now - (FileTicketStore::KEEP_WEEKS * 7 * 86_400)
       damaged = bucket_path(old - (7 * 86_400))
       described_class.create(now: old)
@@ -156,8 +156,20 @@ RSpec.describe TicketStore do
       expect { token = described_class.create(now: now) }.to output(/読み込み失敗/).to_stderr
 
       expect(described_class.find(token, now: now)).to include("status" => "active")
-      expect(File.binread(damaged)).to eq("corrupt-old-bucket")
+      expect(File.exist?(damaged)).to be(false)
       expect(File.exist?(bucket_path(old))).to be(false)
+    end
+
+    it "一時的な I/O エラーで読めない古い週は削除しない" do
+      old = now - (FileTicketStore::KEEP_WEEKS * 7 * 86_400)
+      described_class.create(now: old)
+      path = bucket_path(old)
+      original = File.binread(path)
+      allow(File).to receive(:read).and_call_original
+      allow(File).to receive(:read).with(path).and_raise(Errno::EIO)
+
+      expect { described_class.create(now: now) }.to output(/古い週ファイルの読み込み失敗 .*Errno::EIO/).to_stderr
+      expect(File.binread(path)).to eq(original)
     end
 
     it "新しい週に発行した後で古い週の時刻で発行しても、新しい週のファイルとチケットは残る" do

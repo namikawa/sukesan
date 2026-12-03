@@ -49,7 +49,8 @@ module FileSchedulingTickets
     keys = recent_bucket_keys(now, FileTicketStore::KEEP_WEEKS)
     active = load_scheduling_buckets(keys)
     old = booking_bucket_keys.select { |key| key < keys.min }
-    active + load_scheduling_buckets(old).select { |ticket| TicketStatus.change_protected?(ticket) }
+    old_tickets = old.flat_map { |key| read_old_bucket(key)&.values || [] }
+    active + old_tickets.select { |ticket| TicketStatus.change_protected?(ticket) }
   end
 
   def booking_change_tickets
