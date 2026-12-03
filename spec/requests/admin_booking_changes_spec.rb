@@ -235,6 +235,18 @@ RSpec.describe "管理画面のSlack予約変更・取消" do
     expect(record(change).fetch("booking_change")).to eq(change)
   end
 
+  it "Googleを再連携する前の承認待ちの依頼を承認できない" do
+    change = seed_change
+    TokenStore.save("access_token" => "test-only", "expires_at" => 4_102_444_800,
+                    "scheduling_connection_id" => "reconnected")
+    login_admin!
+
+    post_action(change, "approve")
+    expect(last_response.status).to eq(409)
+    expect(record(change).fetch("booking_change")).to eq(change)
+    expect(a_request(:any, /googleapis\.com/)).not_to have_been_made
+  end
+
   it "期限・専用キー失効後も確認済みの変更を記録し、保護枠を解放して結果を表示する" do
     expired = Time.now - (31 * 86_400)
     change = seed_change(status: "unknown", attempted_at: expired)
@@ -276,12 +288,15 @@ RSpec.describe "管理画面のSlack予約変更・取消" do
     end
     expect(record(change).fetch("booking_change")).to eq(change)
 
+    url = "#{GoogleCalendarClient::BASE}/calendars/primary/events/#{change.fetch('event_id')}"
+    get_event = stub_request(:get, url).to_return(status: 404)
     post_action(change, "resolve", verified: "yes", outcome: "cancelled")
     expect(last_response.status).to eq(303)
     follow_redirect!
     expect(last_response.body).to include("取消済み")
     expect(record(change)).to include("status" => "cancelled", "google_deleted" => true,
                                       "booking_change" => include("status" => "cancelled", "protected" => false))
+    expect(get_event).to have_been_requested.once
   end
 
   %w[reschedule cancel].each do |kind|
@@ -301,9 +316,10 @@ RSpec.describe "管理画面のSlack予約変更・取消" do
 
       saved = record(change)
       expect(saved).to include("slot_start" => actual.fetch("starts_at"), "slot_end" => actual.fetch("ends_at"),
-                               "scheduling_event_etag" => '"manually-moved"')
+                               "scheduling_event_etag" => nil)
       expect(saved.fetch("booking_change")).to include(
-        "actual_slot" => actual, "original" => original, "destination" => change["destination"], "protected" => false
+        "actual_slot" => actual, "original" => original, "destination" => change["destination"], "protected" => false,
+        "result_etag" => '"manually-moved"'
       )
       expect(get_event).to have_been_requested.once
       expect(a_request(:patch, /googleapis\.com/)).not_to have_been_made
@@ -323,6 +339,8 @@ RSpec.describe "管理画面のSlack予約変更・取消" do
     post_action(change, "resolve", verified: "yes", outcome: "moved",
                                    actual_starts_at: "#{date}T13:00", actual_ends_at: "#{date}T13:30")
     expect(last_response.status).to eq(409)
+    expect(last_response.body).to eq("Google カレンダーの今の予定と食い違うため記録できません。元のカレンダーを確認してください。")
+    expect(record(change).fetch("booking_change")).to eq(change)
     post_action(change, "resolve", verified: "yes", outcome: "moved",
                                    actual_starts_at: "#{date}T13:00:30", actual_ends_at: "#{date}T13:30:45")
     expect(last_response.status).to eq(303)
@@ -333,9 +351,9 @@ RSpec.describe "管理画面のSlack予約変更・取消" do
 
     saved = record(change)
     expect(saved).to include("slot_start" => actual.fetch("starts_at"), "slot_end" => actual.fetch("ends_at"),
-                             "scheduling_event_etag" => '"manually-moved"')
+                             "scheduling_event_etag" => nil)
     outcome = saved.fetch("booking_change")
-    expect(outcome).to include("actual_slot" => actual, "protected" => false)
+    expect(outcome).to include("actual_slot" => actual, "protected" => false, "result_etag" => '"manually-moved"')
     expect(outcome.fetch("owner_notices").last.fetch("text")).to include("13:00:30", "13:30:45")
     peer_text = SlackSchedulingBookingChange.result_text(title, "rescheduled", outcome)
     expect(peer_text).to include("13:00:30〜13:30:45", "10:00〜10:30")

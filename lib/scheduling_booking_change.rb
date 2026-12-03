@@ -15,6 +15,7 @@ class SchedulingBookingChange # rubocop:disable Metrics/ClassLength
   include SchedulingBookingChangeReceipts
 
   class Conflict < StandardError; end
+  class ManualResultMismatch < StandardError; end
   class Unavailable < StandardError; end
 
   BINDING = %w[account peer thread_id].freeze

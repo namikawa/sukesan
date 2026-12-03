@@ -437,7 +437,7 @@ RSpec.describe SchedulingBookingService do
     fetched_event = google_event.merge(event_version_fields(edited_etag))
     allow(calendar).to receive(:get_event).with(ticket.fetch("event_id")).and_return(fetched_event)
     expect(service.lookup(request_id: request_id)).to include("status" => "confirmed")
-    expect(ticket).to include("scheduling_event_etag" => edited_etag)
+    expect(ticket).not_to have_key("scheduling_event_etag")
     expect(calendar).to have_received(:create_event).once
   end
 
@@ -476,8 +476,11 @@ RSpec.describe SchedulingBookingService do
       )
       allow(TicketStore).to receive(:update_scheduling!).and_call_original
       expect(booking(booking_service, request: duplicate, agreement: agreement)).to eq(confirmed)
-      expected_etag = immediate_lookup ? edited_etag : event_etag
-      expect(ticket).to include("scheduling_event_etag" => expected_etag)
+      if immediate_lookup
+        expect(ticket).not_to have_key("scheduling_event_etag")
+      else
+        expect(ticket).to include("scheduling_event_etag" => event_etag)
+      end
       expect(record(duplicate)).not_to have_key("scheduling_event_etag")
       expect(confirmations).to eq([confirmed.fetch("booking_id")])
       expect(calendar).to have_received(:create_event).with(
@@ -532,7 +535,8 @@ RSpec.describe SchedulingBookingService do
     allow(calendar).to receive(:get_event).with(id).and_return(*different_events, fetched_event)
     different_events.size.times { expect(service.lookup(request_id: request_id)).to eq("status" => "unknown") }
     expect(service.lookup(request_id: request_id)).to include("status" => "confirmed")
-    expect(ticket).to include("status" => "used", "scheduling_event_etag" => event_etag)
+    expect(ticket["status"]).to eq("used")
+    expect(ticket).not_to have_key("scheduling_event_etag")
   end
 
   it "作成結果の再照合で主催者を確かめられない予定は変更用の版を保存しない" do
@@ -901,10 +905,12 @@ RSpec.describe SchedulingBookingService do
     expect(calendar).to receive(:create_event).once.and_raise(GoogleCalendarClient::Conflict)
     expect(calendar).to receive(:get_event).once do |id|
       expect(id).to eq(ticket.fetch("event_id"))
-      google_event(id: id)
+      google_event(id: id).merge(event_version_fields(edited_etag))
     end
 
-    expect { |notification| booking(&notification) }.to yield_with_args(include("status" => "used"))
+    expect { |notification| booking(agreement: conversation_intent, &notification) }
+      .to yield_with_args(include("status" => "used"))
+    expect(ticket).not_to have_key("scheduling_event_etag")
   end
 
   it "Googleの明確な拒否は終端状態として残し、後続の照会でイベント取得を行わない" do

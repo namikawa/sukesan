@@ -14,7 +14,7 @@ MCP を使う場合は、通常の設定に加えて、MCP プロセスの環境
 | `get_scheduling_conversation` | `GET /conversations/:id` または `POST /conversations/resolve` | 案件の `id` で進行状況を取得する。返信から探す場合は `account, peer, thread_id, in_reply_to` を指定する。同じ専用キーで送信を記録し、現在その提示への返信を待っている案件が対象。 |
 | `advance_scheduling_conversation` | `POST /conversations/:id/actions` | MCP では `id` と `operation` を渡す。HTTP では `operation` の中身を JSON ボディで送る。 |
 
-確定後の返信を受け付けるワーカーは、`GET /conversations/:id?booking_change_intake=1` で元の予約を照合できます。追加される `booking_change_intake.status` は、受付可能なら `eligible`、期限を過ぎたら `expired`、元の予約や連携先を照合できない場合は `unavailable` です。`eligible` のときは受付期限の `expires_at` も返ります。この照合には保存済みの記録を使います。同じ応答の `booking_change` から現在の手配と宛先別の配信状況を取得できます。所有者が元の予定を手動で確認した変更では `actual_slot` に確定した実日時が入ります。その後、結果を相手に伝える前に同じ予定の再移動を検出すると、`observed_slot` に再取得した日時が入ります。
+確定後の返信を受け付けるワーカーは、`GET /conversations/:id?booking_change_intake=1` で元の予約を照合できます。追加される `booking_change_intake.status` は、受付可能なら `eligible`、期限を過ぎたら `expired`、元の予約を照合できない場合は `unavailable` です。元の予約と現在のGoogle連携が異なる場合も依頼を受け付け、手配はせず所有者に相談します（`calendar_changed`）。`eligible` のときは受付期限の `expires_at` も返ります。この照合には保存済みの記録を使います。同じ応答の `booking_change` から現在の手配と宛先別の配信状況を取得できます。所有者が元の予定を手動で確認した変更では `actual_slot` に確定した実日時が入ります。その後、結果を相手に伝える前に同じ予定の再移動を検出すると、`observed_slot` に再取得した日時が入ります。
 
 Slackワーカーは同じ専用キーで `POST /conversations/:id/booking-change` を呼びます。操作は `observe`（本人の依頼と投稿の版を記録）、`offer_sent`・`select`（提示と選択を関連付ける）、`execute`・`reconcile`（予定を手配・照合）、`begin_result`・`result_sent`・`hold_result`（相手への連絡を記録）です。予定IDと日時は元の予約と保存した候補から決まります。管理者は管理画面から、委任期間外の個別承認と、元カレンダーで確認した結果の記録を行えます。[確定後の手配と通知](slack-scheduling.md#確定後の依頼を確認する)
 

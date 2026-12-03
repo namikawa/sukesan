@@ -25,6 +25,7 @@ RSpec.describe "Slack 確定予約の変更 API" do
   let(:period) { ["#{day}T00:00:00+09:00", "#{day + 1}T00:00:00+09:00"] }
   let(:record) { save_booking }
   let(:path) { "/api/v1/scheduling/conversations/#{record.fetch('id')}" }
+  let(:manual_mismatch) { "Google カレンダーの今の予定と食い違うため記録できません。元のカレンダーを確認してください。" }
 
   before do
     clock
@@ -40,7 +41,8 @@ RSpec.describe "Slack 確定予約の変更 API" do
     allow(SlackNotifier).to receive(:deliver).and_return(:sent)
     allow(SchedulingBookingChangeCalendar).to receive(:new).and_return(calendar)
     allow(calendar).to receive_messages(original_event: event, original_at?: true, available?: true, sendable?: true,
-                                        result_check: [:current], reconcile: [:unknown], current_occurrence: nil)
+                                        result_check: [:current], reconcile: [:unknown],
+                                        current_occurrence: [:unavailable])
     stub_candidates(destination)
   end
 
@@ -123,11 +125,18 @@ RSpec.describe "Slack 確定予約の変更 API" do
 
   def google_event_url = "https://www.googleapis.com/calendar/v3/calendars/primary/events/event-id"
 
-  def google_event_response(etag, period: original)
+  def google_event_response(etag, period: original, fields: {})
     value = { "id" => "event-id", "status" => "confirmed", "organizer" => { "self" => true }, "etag" => etag,
               "start" => { "dateTime" => period.fetch("starts_at") },
               "end" => { "dateTime" => period.fetch("ends_at") } }
-    { status: 200, body: JSON.generate(value), headers: { "Content-Type" => "application/json" } }
+    { status: 200, body: JSON.generate(value.merge(fields)), headers: { "Content-Type" => "application/json" } }
+  end
+
+  def expect_manual_mismatch(change, outcome)
+    before = ticket
+    resolve_in_admin(change, outcome, status: 409)
+    expect(last_response.body).to eq(manual_mismatch)
+    expect(ticket).to eq(before)
   end
 
   def link_request_to_original
@@ -366,12 +375,13 @@ RSpec.describe "Slack 確定予約の変更 API" do
     allow(SchedulingBookingChangeCalendar).to receive(:new).and_call_original
     read = stub_request(:get, google_event_url).to_return(
       google_event_response('"old"'), google_event_response('"old"'), { status: 503 },
-      google_event_response('"edited"')
+      google_event_response('"edited"', period: later_slot), google_event_response('"edited"')
     )
     refusal = reject_slack_cancellation
     ready = observe
     unresolved = execute(ready)
     expect(unresolved).to include("status" => "unknown", "reason" => "upstream_rejected_original_unverified")
+    expect_manual_mismatch(unresolved, "unchanged")
     resolve_in_admin(unresolved, "unchanged")
 
     result = submit("reconcile", change: ready)
@@ -387,7 +397,44 @@ RSpec.describe "Slack 確定予約の変更 API" do
                                                                              "10:00", "10:30")).once
     expect(SlackNotifier).to have_received(:deliver).twice
     expect(refusal).to have_been_requested.once
-    expect(read).to have_been_requested.times(4)
+    expect(read).to have_been_requested.times(6)
+  end
+
+  %w[unchanged cancelled].each do |outcome|
+    it "手動結果 #{outcome} は別日時や終日の予定が残る場合に拒み、読取失敗なら記録する" do
+      ready = observe
+      allow(calendar).to receive(:apply).and_return([:unknown])
+      unresolved = execute(ready)
+      expect(ticket.dig("booking_change", "protected")).to be(true)
+      allow(SchedulingBookingChangeCalendar).to receive(:new).and_call_original
+      all_day = { "start" => { "date" => day.iso8601 }, "end" => { "date" => (day + 1).iso8601 } }
+      read = stub_request(:get, google_event_url).to_return(
+        google_event_response(nil, period: later_slot), google_event_response(nil, fields: all_day), { status: 503 }
+      )
+
+      expect_manual_mismatch(unresolved, outcome)
+      expect_manual_mismatch(unresolved, outcome)
+      resolve_in_admin(unresolved, outcome)
+      expect(ticket.fetch("booking_change")).to include("status" => outcome, "protected" => false, "manual" => true)
+      expect(read).to have_been_requested.times(3)
+    end
+  end
+
+  it "繰り返し予定が残っていれば手動取消を拒み、同じIDが取消済みなら記録する" do
+    ready = observe
+    allow(calendar).to receive(:apply).and_return([:unknown])
+    unresolved = execute(ready)
+    allow(SchedulingBookingChangeCalendar).to receive(:new).and_call_original
+    read = stub_request(:get, google_event_url).to_return(
+      google_event_response(nil, fields: { "recurrence" => ["RRULE:FREQ=WEEKLY"] }),
+      { status: 200, body: JSON.generate("id" => "event-id", "status" => "cancelled") }
+    )
+
+    expect_manual_mismatch(unresolved, "cancelled")
+    resolve_in_admin(unresolved, "cancelled")
+    expect(ticket).to include("status" => "cancelled", "google_deleted" => true)
+    expect(ticket.fetch("booking_change")).to include("status" => "cancelled", "protected" => false, "manual" => true)
+    expect(read).to have_been_requested.twice
   end
 
   it "送信開始の保存応答を失った時は送信せず、元枠に予定があっても自動再送しない" do
@@ -496,6 +543,35 @@ RSpec.describe "Slack 確定予約の変更 API" do
     expect(SlackNotifier).to have_received(:deliver).with(a_string_including("直前の変更前", "直前の変更後"))
   end
 
+  it "後から照合した変更の版は結果配信に使い、移動後の取消は所有者に相談する" do
+    ready = select_slot(observe("reschedule_requested"))
+    allow(calendar).to receive(:apply).and_return([:unknown])
+    expect(execute(ready)).to include("status" => "unknown")
+    allow(SchedulingBookingChangeCalendar).to receive(:new).and_call_original
+    response = google_event_response('"edited"', period: destination)
+    changed_event = JSON.parse(response.fetch(:body)).merge(
+      "extendedProperties" => { "private" => { GoogleSchedulingEvents::CHANGE_OPERATION_PROPERTY => ready.fetch("id") } }
+    )
+    stub_request(:get, google_event_url).to_return(response.merge(body: JSON.generate(changed_event)))
+
+    result = submit("reconcile", change: ready)
+    expect(result).to include("status" => "rescheduled", "peer_delivery" => "pending")
+    expect(ticket).to include("slot_start" => destination["starts_at"], "scheduling_event_etag" => nil)
+    expect(ticket.dig("booking_change", "result_etag")).to eq('"edited"')
+    sending = submit("begin_result", change: result)
+    expect(sending["peer_delivery"]).to eq("sending")
+    posted = slack_ts(10)
+    submit("result_sent", change: sending, message_id: posted)
+
+    later = slack_ts(9)
+    following = observe(confirmation_message_id: posted, processed_through: later, evidence: [message(later)])
+    expect(following).to include(
+      "status" => "owner_review", "reason" => "original_unverified", "owner_delivery" => "sent"
+    )
+    expect(a_request(:delete, google_event_url)).not_to have_been_made
+    expect(a_request(:patch, google_event_url)).not_to have_been_made
+  end
+
   it "配信前の一時取得失敗を再照合できるが、相手への送信結果不明から新しい送信を許可しない" do
     ready = observe
     allow(calendar).to receive(:apply).and_return([:confirmed])
@@ -547,7 +623,7 @@ RSpec.describe "Slack 確定予約の変更 API" do
         allow(SchedulingBookingChangeCalendar).to receive(:new).and_call_original
         read = stub_request(:get, google_event_url).to_return(google_event_response(etag, period: later_slot))
 
-        resolve_in_admin(unresolved, "rescheduled", status: 409)
+        expect_manual_mismatch(unresolved, "rescheduled")
         expect(ticket).to include("slot_start" => original["starts_at"], "scheduling_event_etag" => '"old"')
         expect(ticket.dig("booking_change", "protected")).to be(true)
 
@@ -572,11 +648,12 @@ RSpec.describe "Slack 確定予約の変更 API" do
     observed_period = stored_period.map { |time| time + 3600 }
     stored_slot = stored_period.map(&:iso8601).then { |values| %w[starts_at ends_at].zip(values).to_h }
     observed_slot = observed_period.map(&:iso8601).then { |values| %w[starts_at ends_at].zip(values).to_h }
-    allow(calendar).to receive(:current_occurrence).and_return([stored_period, '"manual"'])
+    allow(calendar).to receive(:current_occurrence).and_return([:present, stored_period, '"manual"'])
     resolve_in_admin(execute(ready), "moved", actual_starts_at: manual_start.strftime("%Y-%m-%dT%H:%M"),
                                               actual_ends_at: manual_end.strftime("%Y-%m-%dT%H:%M"))
     expect(ticket).to include("slot_start" => stored_slot["starts_at"], "slot_end" => stored_slot["ends_at"],
-                              "scheduling_event_etag" => '"manual"', "scheduling_duration_minutes" => 30)
+                              "scheduling_event_etag" => nil, "scheduling_duration_minutes" => 30)
+    expect(ticket.dig("booking_change", "result_etag")).to eq('"manual"')
 
     allow(calendar).to receive(:result_check)
       .with(anything, operation_id: ready.fetch("id"), destination: stored_period, etag: '"manual"',

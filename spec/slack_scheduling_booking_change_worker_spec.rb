@@ -207,6 +207,7 @@ RSpec.describe SlackSchedulingWorker, "確定後の自動受付" do
     let(:change_id) { "change_#{'c' * 64}" }
     let(:original) { record.fetch("booking").slice("starts_at", "ends_at") }
     let(:destination) { { "starts_at" => "2026-12-03T07:00:00Z", "ends_at" => "2026-12-03T07:30:00Z" } }
+    let(:offer_slots) { [destination] }
 
     before do
       allow(SlackSchedulingBookingChange).to receive(:new).and_call_original
@@ -282,7 +283,7 @@ RSpec.describe SlackSchedulingWorker, "確定後の自動受付" do
       change = operation.slice("confirmation_message_id", "processed_through", "evidence").merge(
         "id" => change_id, "status" => status, "kind" => kind, "original" => original
       )
-      change.merge!("offer_version" => 1, "slots" => [destination]) if kind == "reschedule"
+      change.merge!("offer_version" => 1, "slots" => offer_slots) if kind == "reschedule"
       change
     end
 
@@ -330,6 +331,8 @@ RSpec.describe SlackSchedulingWorker, "確定後の自動受付" do
 
       expect(@operations.map { |operation| operation.fetch("action") })
         .to eq(%w[observe offer_sent select execute reconcile begin_result result_sent])
+      offer = @messages.find { |message| message["ts"] == @operations[1]["message_id"] }
+      expect(offer.fetch("text")).to include("\n1. ")
       expect(@operations[2]).to include("offer_version" => 1, "position" => 1,
                                         "selection" => include("message_id" => selection))
       expect(@operations[3]).to include("selection" => @operations[2].fetch("selection"),
@@ -339,6 +342,27 @@ RSpec.describe SlackSchedulingWorker, "確定後の自動受付" do
       expect(worker.status(id:).fetch("booking_change")).to include(
         "status" => "rescheduled", "peer_delivery" => "sent", "owner_delivery" => "sent"
       )
+    end
+
+    context "確定前に候補を3件送った案件" do
+      let(:later) { { "starts_at" => "2026-12-03T08:00:00Z", "ends_at" => "2026-12-03T08:30:00Z" } }
+      let(:offer_slots) { [destination, later] }
+
+      %w[2番で 2つ目].each do |answer|
+        it "変更候補を4番から振り、#{answer}を選択として扱わない" do
+          write_state(id, read_state(id).merge("next_offset" => 3))
+          post("日程変更")
+          poll
+          poll
+          expect(@messages.last.fetch("text")).to include("\n4. ", "\n5. ")
+          expect(read_state(id)).to include("booking_change_next_offer_offset" => 5)
+
+          post(answer)
+          poll
+          expect(@operations.map { |operation| operation.fetch("action") }).to eq(%w[observe offer_sent observe])
+          expect(@operations.last).to include("request_status" => "needs_clarification")
+        end
+      end
     end
 
     it "候補への同意を編集、削除、別の追伸で変更した場合は相談に進む" do

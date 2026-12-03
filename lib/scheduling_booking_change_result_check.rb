@@ -2,14 +2,19 @@
 
 module SchedulingBookingChangeResultCheck
   def current_occurrence(ticket)
-    return unless same_connection?(ticket)
+    return [:unavailable] unless same_connection?(ticket)
 
+    id = ticket.fetch("event_id")
     event = get_event(ticket)
-    actual = GoogleSchedulingEvents.single_organized_period(event, ticket.fetch("event_id"))
-    [actual, GoogleSchedulingEvents.strong_etag(event["etag"])] if actual
+    return [:missing] if event.nil?
+    return [:unavailable] unless event["id"] == id
+    return [:missing] if event["status"] == "cancelled"
+
+    period = GoogleSchedulingEvents.single_organized_period(event, id)
+    period ? [:present, period, GoogleSchedulingEvents.strong_etag(event["etag"])] : [:present]
   rescue StandardError => e
-    warn "[SchedulingBookingChangeCalendar] 手動結果の版を確認できません: #{e.class}"
-    nil
+    warn "[SchedulingBookingChangeCalendar] 手動結果と対象の予定を照合できません: #{e.class}"
+    [:unavailable]
   end
 
   def result_check(ticket, operation_id:, destination: nil, etag: nil, manual: false, original: false)

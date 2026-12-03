@@ -214,7 +214,7 @@ RSpec.describe "日程調整専用 API の会話" do
     expect(TokenStore).not_to receive(:save)
     expect(GoogleCalendarClient).not_to receive(:new)
 
-    expect(booking_change_intake(record)).to eq("status" => "unavailable")
+    expect(booking_change_intake(record)).to eq("status" => "eligible", "expires_at" => morning)
     expect(TokenStore.load).not_to have_key("scheduling_connection_id")
   end
 

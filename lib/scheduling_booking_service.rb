@@ -104,7 +104,7 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
 
   # 受付の可否は保存済みの元予約だけで判定する。未確認の予約は再照会しない。
   def booking_change_intake(record, original: booking_change_original_for(record))
-    return outcome("unavailable") unless original && original["status"] == "used" && same_connection?(original)
+    return outcome("unavailable") unless original && original["status"] == "used"
 
     expires_at = booking_change_expires_at(original)
     now >= expires_at ? outcome("expired") : outcome("eligible", "expires_at" => expires_at.iso8601)
@@ -536,8 +536,8 @@ class SchedulingBookingService # rubocop:disable Metrics/ClassLength
   def reconcile(ticket)
     return unless same_connection?(ticket) && calendar_client
 
-    registration, etag = SchedulingBookingEvent.new(@calendar_client, ticket).state_with_etag
-    confirm(ticket, etag:) if registration == :confirmed
+    registration = SchedulingBookingEvent.new(@calendar_client, ticket).state
+    confirm(ticket) if registration == :confirmed
   end
 
   def confirm(ticket, etag: nil)

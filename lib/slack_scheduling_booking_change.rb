@@ -37,11 +37,20 @@ class SlackSchedulingBookingChange # rubocop:disable Metrics/ClassLength
   CANCEL_ACTION = /(?:(?:キャンセルして|取り消して|取消して|中止して)#{PLEASE}|#{CANCELLATION}を?#{REQUEST})/
   CANCEL = /\A(?:#{MEETING}の?#{CANCELLATION}|(?:#{MEETING}を?)?#{CANCEL_ACTION})\z/
   COURTESY = /
-    (?:(?:どうも|いつも|ご連絡|ご対応|日程調整)?ありがとうござい(?:ます|ました)|
-      お世話になっております|(?:承知|了解)(?:しました|いたしました|です)|
-      (?:当日は|引き続き)?よろしく#{REQUEST})
+    (?:(?:どうも)?ありがとう(?:ござい(?:ます|ました))?|(?:いつも|ご連絡|ご対応|日程調整)ありがとうござい(?:ます|ました)|
+      どうも|助かり(?:ます|ました)|感謝です|
+      (?:承知|了解)(?:しました|いたしました|です)?|かしこまりました|承りました|(?:わ|分)かりました|
+      (?:[Oo][Kk]|オッケー)(?:です)?|はい|
+      お世話になっております|お疲れ(?:さま|様)です|(?:当日は?|引き続き)?よろしく(?:です|#{REQUEST})?)
   /x
-  NEUTRAL = /\A#{COURTESY}(?:[。!,、 ]+#{COURTESY})*\z/
+  POSITIVE_EMOJI = /
+    (?::(?:\+1|thumbsup|ok_hand|pray|bow|smile|blush|tada|
+           white_check_mark|heavy_check_mark|ok|sparkles|raised_hands|clap):
+      (?::skin-tone-[2-6]:)?|
+      [👍👌🙏🙌👏]\uFE0F?[🏻🏼🏽🏾🏿]?|🙇\uFE0F?[🏻🏼🏽🏾🏿]?(?:\u200D[♀♂]\uFE0F?)?|[😄😊🎉✅✔🆗✨]\uFE0F?)
+  /x
+  COURTESY_SEPARATOR = /[。.!、,~〜〰ー[:space:]]/
+  NEUTRAL = /\A(?:(?:#{COURTESY}|#{POSITIVE_EMOJI})#{COURTESY_SEPARATOR}*+)++\z/
   KEEP_ORIGINAL = /\A元の(?:日時|日程)のまま(?:で#{REQUEST})?\z/
 
   def initialize(slack:, state:, record:, auth:, offer: nil)

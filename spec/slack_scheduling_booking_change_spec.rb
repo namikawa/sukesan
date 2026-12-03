@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "slack_scheduling_worker"
+require "timeout"
 require "tmpdir"
 
 RSpec.describe SlackSchedulingWorker, "#booking_change_request" do
@@ -95,6 +96,48 @@ RSpec.describe SlackSchedulingWorker, "#booking_change_request" do
     stub_page([confirmation, *irrelevant])
 
     expect(request_change).to eq("id" => id, "request_status" => "none")
+  end
+
+  it "挨拶や了承、前向きな絵文字だけの返信は依頼なしと判定する" do
+    replies = [
+      "ありがとう！ ありがとうございます、ありがとうございました。どうもありがとう〜どうもありがとうございます",
+      "どうも, 助かります。助かりました！感謝ですー",
+      "了解、了解です、了解しました、了解いたしました、承知、承知です、承知しました、承知いたしました",
+      "かしこまりました、承りました、わかりました、分かりました",
+      "OK、ＯＫです、オッケー、オッケーです、はい",
+      "お疲れさまです、お疲れ様です、よろしく、よろしくです。当日よろしくお願いします！",
+      "当日はよろしくお願いいたします　引き続きよろしく",
+      ":+1::skin-tone-2: :thumbsup:、:ok_hand: :pray: :bow: :smile: :blush: :tada:",
+      ":white_check_mark: :heavy_check_mark: :ok: :sparkles: :raised_hands: :clap::skin-tone-6:",
+      "👍🏻👌🙏🏽🙇🏿‍♀️😄😊🎉✅✔️🆗✨🙌👏",
+      "ありがとう👍 了解です〜　よろしくですー",
+      "はい了解しました", "了解〰ありがとう", "ありがとうございますよろしくお願いします"
+    ]
+    replies.each do |text|
+      stub_page([confirmation, reply(text)])
+      expect(request_change).to eq("id" => id, "request_status" => "none"), text
+    end
+  end
+
+  it "了承に疑問符や別の用件が含まれるときは従来どおり要確認とする" do
+    replies = [
+      "了解？", "OKです?", "了解です。キャンセルしてください", "キャンセルしないでください", "👍 ところで",
+      "はい了解しましたがキャンセルで", "了解〰？"
+    ]
+    replies.each do |text|
+      stub_page([confirmation, reply(text)])
+      expect(request_change).to eq("id" => id, "request_status" => "needs_clarification"), text
+    end
+  end
+
+  it "約4万文字の連続した挨拶と、末尾に別の文字がある返信を判定できる" do
+    text = "どうもありがとう" * 5_000
+    Timeout.timeout(5) do
+      stub_page([confirmation, reply(text)])
+      expect(request_change).to eq("id" => id, "request_status" => "none")
+      stub_page([confirmation, reply("#{text}が")])
+      expect(request_change).to eq("id" => id, "request_status" => "needs_clarification")
+    end
   end
 
   it "編集された依頼、明確でない返信、相反する依頼を要確認にする" do
