@@ -1031,6 +1031,28 @@ RSpec.describe "Slack の DM と日程調整 API" do
       allow(Time).to receive(:now).and_return(monday + second)
     end
 
+    it "Googleを再連携した後の取消を受け付け、Googleに送らず所有者に相談する" do
+      with_confirmed_change_case do |worker, api, id, _restart|
+        google_calls = google_calendar_request_count
+        TokenStore.save("scheduling_connection_id" => "reconnected", "access_token" => "integration-access",
+                        "expires_at" => (monday + 3600).to_i)
+        record = api.get_conversation(id:, booking_change_intake: true)
+        expect(record.fetch("booking_change_intake")).to include("status" => "eligible")
+
+        incoming << reply("予約取消", "000001")
+        advance_to(62)
+        progress(worker, id) { worker.status(id:).dig("booking_change", "owner_delivery") == "sent" }
+        change = api.get_conversation(id:, booking_change_intake: true).fetch("booking_change")
+        expect(change).to include("kind" => "cancel", "status" => "owner_review", "reason" => "calendar_changed",
+                                  "owner_delivery" => "sent")
+        expect(owner_updates).to contain_exactly(
+          a_string_including("Google連携が変わっています。", "/admin/scheduling/booking-changes/#{id}")
+        )
+        expect(google_calendar_request_count).to eq(google_calls)
+        expect(outbox.size).to eq(2)
+      end
+    end
+
     it "履歴枠を共有する二つの案件で、期限のフォローと確定済み予約の取消連絡を一度ずつ送る" do
       delete = cancel_request
       with_confirmed_change_case do |worker, api, id, restart|
@@ -1902,7 +1924,7 @@ RSpec.describe "Slack の DM と日程調整 API" do
         advance_to(62)
         progress(worker, id) { outbox.last.fetch("text").include?("変更候補") }
         advance_to(125)
-        incoming << reply("1番でお願いします。", "000001")
+        incoming << reply("4番でお願いします。", "000001")
         advance_to(126)
         progress(worker, id) { worker.status(id:).dig("booking_change", "status") == "rescheduled" }
         expect(outbox.length).to eq(3)
@@ -1949,7 +1971,7 @@ RSpec.describe "Slack の DM と日程調整 API" do
         advance_to(62)
         progress(worker, id) { outbox.last.fetch("text").include?("変更候補") }
         advance_to(125)
-        incoming << reply("1番でお願いします。", "000001")
+        incoming << reply("4番でお願いします。", "000001")
         advance_to(126)
         progress(worker, id) { worker.status(id:).dig("booking_change", "status") == "rescheduled" }
         append_bot_replies(count: SlackSchedulingClient::PAGE_SIZE - 2)
@@ -2041,9 +2063,18 @@ RSpec.describe "Slack の DM と日程調整 API" do
 
     it "本人の明確な取消を1回だけ条件付きで削除し、再起動後も相手と所有者に1回ずつ伝える" do
       cancel_request
-      with_confirmed_change_case do |worker, _api, id, restart|
-        incoming << reply("予約を取り消してください。", "000001")
+      with_confirmed_change_case do |worker, api, id, restart|
+        ["ありがとう！", "了解です〜　OK！", ":+1::skin-tone-2:", "👍🏽🎉"].each_with_index do |text, index|
+          incoming << reply(text, format("%06d", index + 1))
+        end
         advance_to(62)
+        worker.once
+        expect(worker.send(:read_case, id).dig("booking_change", "status")).to eq("none")
+        expect(api.get_conversation(id:, booking_change_intake: true)["booking_change"]).to be_nil
+        expect(owner_updates).to be_empty
+
+        incoming << reply("予約を取り消してください。", "000001")
+        advance_to(63)
         progress(worker, id) { worker.status(id:).dig("booking_change", "peer_delivery") == "sent" }
         2.times { restart.call.once }
         expect(cancel_request).to have_been_requested.once
@@ -2065,7 +2096,7 @@ RSpec.describe "Slack の DM と日程調整 API" do
         progress(worker, id) { outbox.last.fetch("text").include?("変更候補") }
         expect(patch_request).not_to have_been_requested
         advance_to(125)
-        incoming << reply("1番でお願いします。", "000001")
+        incoming << reply("4番でお願いします。", "000001")
         advance_to(126)
         restarted = restart.call
         progress(restarted, id) { restarted.status(id:).dig("booking_change", "peer_delivery") == "sent" }

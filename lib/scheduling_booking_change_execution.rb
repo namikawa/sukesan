@@ -100,7 +100,7 @@ module SchedulingBookingChangeExecution # rubocop:disable Metrics/ModuleLength
       calendar.apply(@ticket, original_event: event, operation_id: @change.fetch("id"), destination: target)
     end
     case result
-    when :confirmed then finish(target ? "rescheduled" : "cancelled", etag:)
+    when :confirmed then finish(target ? "rescheduled" : "cancelled", event_etag: etag)
     when :rejected then refused_trial
     else mark_unknown("result_unconfirmed")
     end
@@ -127,29 +127,31 @@ module SchedulingBookingChangeExecution # rubocop:disable Metrics/ModuleLength
       calendar&.reconcile(@ticket, operation_id: @change.fetch("id"), destination: target)
     end
     if target && result == :confirmed
-      finish("rescheduled", etag:)
+      finish("rescheduled", result_etag: etag)
     else
       mark_unknown("result_unconfirmed")
     end
   end
 
-  def finish(status, etag: nil, reason: nil, manual: false, through: @change["processed_through"],
+  def finish(status, event_etag: nil, result_etag: event_etag, reason: nil, manual: false,
+             through: @change["processed_through"],
              execution_id: @change["execution_fingerprint"], actual_slot: nil)
     result = @change.merge(
       "status" => status, "protected" => false, "trial_phase" => "finished", "reason" => reason,
       "approval_required" => false, "manual" => manual, "processed_through" => through,
-      "peer_delivery" => ("pending" if status != "rejected" || reason == "upstream_rejected"), "result_etag" => etag,
+      "peer_delivery" => ("pending" if status != "rejected" || reason == "upstream_rejected"),
+      "result_etag" => result_etag,
       "execution_fingerprint" => execution_id, "actual_slot" => actual_slot
     )
-    persist_changes(add_owner_notice(result, "result"), **result_ticket_attrs(result))
+    persist_changes(add_owner_notice(result, "result"), **result_ticket_attrs(result, event_etag:))
   end
 
-  def result_ticket_attrs(result)
+  def result_ticket_attrs(result, event_etag:)
     case result["status"]
     when "rescheduled"
       slot = result["actual_slot"] || result.fetch("destination")
       starts_at, ends_at = slot.fetch_values("starts_at", "ends_at")
-      { "slot_start" => starts_at, "slot_end" => ends_at, "scheduling_event_etag" => result["result_etag"] }
+      { "slot_start" => starts_at, "slot_end" => ends_at, "scheduling_event_etag" => event_etag }
     when "cancelled"
       { "status" => "cancelled", "google_deleted" => true, "cancelled_at" => now.iso8601 }
     else {}
@@ -223,16 +225,21 @@ module SchedulingBookingChangeExecution # rubocop:disable Metrics/ModuleLength
   end
 
   def record_manual_result(outcome, declared_slot)
-    if outcome == "unchanged" && @change["unsent_reason"] == "upstream_rejected"
-      return finish("rejected", reason: "upstream_rejected", manual: true)
+    case outcome
+    when "unchanged"
+      verify_manual_slot(@change.fetch("original"))
+      if @change["unsent_reason"] == "upstream_rejected"
+        finish("rejected", reason: "upstream_rejected", manual: true)
+      else
+        finish("unchanged", manual: true)
+      end
+    when "cancelled"
+      verify_manual_slot(nil)
+      finish("cancelled", manual: true)
+    when "moved", "rescheduled"
+      slot = outcome == "moved" ? manually_observed_slot(declared_slot) : @change.fetch("destination")
+      finish("rescheduled", actual_slot: slot, result_etag: verify_manual_slot(slot), manual: true)
     end
-
-    slot = case outcome
-           when "moved" then manually_observed_slot(declared_slot)
-           when "rescheduled" then @change.fetch("destination")
-           else return finish(outcome, manual: true)
-           end
-    finish("rescheduled", actual_slot: slot, etag: manual_result_etag(slot), manual: true)
   end
 
   def manually_observed_slot(slot)
@@ -244,11 +251,11 @@ module SchedulingBookingChangeExecution # rubocop:disable Metrics/ModuleLength
     conflict!
   end
 
-  def manual_result_etag(slot)
-    observed, etag = read_calendar { calendar&.current_occurrence(@ticket) }
-    return unless observed
+  def verify_manual_slot(slot)
+    status, observed, etag = read_calendar { calendar&.current_occurrence(@ticket) }
+    return unless status == :present
 
-    conflict! unless observed == parse_slot(slot)
+    raise SchedulingBookingChange::ManualResultMismatch unless slot && observed && observed == parse_slot(slot)
 
     etag
   end

@@ -36,9 +36,8 @@ helpers do
   end
 
   def scheduling_booking_change_view(record, view)
-    connection_id = TokenStore.load(:google)&.fetch("scheduling_connection_id", nil)
     service = SchedulingBookingService.new(key_id: @scheduling_api_key_id, settings: {}, calendar_client: nil,
-                                           connection_id:, admin_email: nil)
+                                           connection_id: nil, admin_email: nil)
     ticket = service.booking_change_original_for(record)
     view.merge!("booking_change_intake" => service.booking_change_intake(record, original: ticket),
                 "booking_change" => nil)

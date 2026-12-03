@@ -75,11 +75,18 @@ class SlackSchedulingBookingChange
       offset = if offer&.fetch("key") == delivery_key("offer")
                  offer.fetch("offset")
                else
-                 @state.fetch("booking_change_next_offer_offset", 0)
+                 pending_offer_offset
                end
       raise Unverified unless offset.is_a?(Integer) && offset >= 0
 
       offset
+    end
+
+    def pending_offer_offset
+      intent = local_delivery("offer")
+      return intent.fetch("offset") if intent&.key?("offset")
+
+      @state.fetch("booking_change_next_offer_offset") { @state.fetch("next_offset", 0) }
     end
 
     def post_change_message(kind, text, intent)
@@ -89,6 +96,7 @@ class SlackSchedulingBookingChange
       return unless authorized
 
       posting = intent.except("retry_at").merge("stage" => "posting")
+      posting["offset"] = offer_offset if kind == "offer"
       save_change_delivery(posting)
       sent = send_change_message(kind, authorized, posting)
       return unless sent

@@ -93,6 +93,7 @@ RSpec.describe SchedulingBookingChangeCalendar do
       expect(engine.original_event(other)).to be_nil
       expect(engine.original_at?(other)).to be(false)
       expect(engine.result_check(other, operation_id:)).to eq([:unavailable])
+      expect(engine.current_occurrence(other)).to eq([:unavailable])
     end
 
     it "別版でも同じ予定が元枠に残っているかは確認できる" do
@@ -274,7 +275,7 @@ RSpec.describe SchedulingBookingChangeCalendar do
 
     it "手動記録時に同じ予定から取得した強ETagと実日時が一致すれば、操作識別子なしで照合できる" do
       get_item(event(event_id, *destination, etag: new_etag))
-      expect(engine.current_occurrence(ticket)).to eq([destination, new_etag])
+      expect(engine.current_occurrence(ticket)).to eq([:present, destination, new_etag])
       expect(engine.result_check(ticket, operation_id:, destination:, etag: new_etag)).to eq([:different, destination])
 
       expect(engine.result_check(ticket, operation_id:, destination:, etag: new_etag, manual: true))
@@ -290,7 +291,7 @@ RSpec.describe SchedulingBookingChangeCalendar do
 
       ['W/"weak"', nil].each do |unusable_etag|
         get_item(event(event_id, *destination, etag: unusable_etag))
-        expect(engine.current_occurrence(ticket)).to eq([destination, nil])
+        expect(engine.current_occurrence(ticket)).to eq([:present, destination, nil])
       end
     end
 
@@ -298,18 +299,24 @@ RSpec.describe SchedulingBookingChangeCalendar do
       get_item(original)
       expect(engine.result_check(ticket, operation_id:, original: true)).to eq([:current, nil, etag])
 
-      [changed.merge("id" => "other"), changed.merge("organizer" => { "self" => false })].each do |response|
-        get_item(response)
-        expect(engine.result_check(ticket, operation_id:, original: true)).to eq([:different, nil])
-        expect(engine.current_occurrence(ticket)).to be_nil
-      end
+      get_item(changed.merge("id" => "other"))
+      expect(engine.result_check(ticket, operation_id:, original: true)).to eq([:different, nil])
+      expect(engine.current_occurrence(ticket)).to eq([:unavailable])
+
+      get_item(changed.merge("organizer" => { "self" => false }))
+      expect(engine.result_check(ticket, operation_id:, original: true)).to eq([:different, nil])
+      expect(engine.current_occurrence(ticket)).to eq([:present])
     end
 
     it "成立を保存済みの取消について、復元と照会不能を検知する" do
       get_item({ "id" => event_id, "status" => "cancelled" })
       expect(engine.result_check(ticket, operation_id:)).to eq([:current])
-      get_item({}, status: 404)
-      expect(engine.result_check(ticket, operation_id:)).to eq([:current])
+      expect(engine.current_occurrence(ticket)).to eq([:missing])
+      [404, 410].each do |status|
+        get_item({}, status:)
+        expect(engine.result_check(ticket, operation_id:)).to eq([:current])
+        expect(engine.current_occurrence(ticket)).to eq([:missing])
+      end
 
       get_item(original)
       expect(engine.result_check(ticket, operation_id:)).to eq([:different, [at("10:00"), at("10:30")]])
@@ -318,6 +325,7 @@ RSpec.describe SchedulingBookingChangeCalendar do
 
       get_item({}, status: 503)
       expect(engine.result_check(ticket, operation_id:)).to eq([:unavailable])
+      expect(engine.current_occurrence(ticket)).to eq([:unavailable])
       get_item({ "id" => event_id, "status" => "cancelled" })
       expect(engine.result_check(ticket, operation_id:)).to eq([:current])
     end

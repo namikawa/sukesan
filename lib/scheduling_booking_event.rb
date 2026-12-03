@@ -29,17 +29,14 @@ class SchedulingBookingEvent
     [:unknown]
   end
 
-  def state = state_with_etag.first
-
-  def state_with_etag
+  def state
     event = @calendar_client.get_event(@id)
-    return [:missing] if event.nil? || (event.is_a?(Hash) && event["id"] == @id && event["status"] == "cancelled")
-    return [:unknown] unless matches?(event)
+    return :missing if event.nil? || (event.is_a?(Hash) && event["id"] == @id && event["status"] == "cancelled")
 
-    [:confirmed, confirmed_etag(event)]
+    matches?(event) ? :confirmed : :unknown
   rescue StandardError => e
     warn "[SchedulingBookingEvent] 予約結果の照会失敗: #{e.class}"
-    [:unknown]
+    :unknown
   end
 
   private

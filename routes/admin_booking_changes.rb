@@ -39,6 +39,8 @@ helpers do
       dispatch_owner_change(owner_change_service(ticket), action, version)
       AuditLog.record(:scheduling_booking_change, ip: client_ip, target: "#{id} action=#{action}")
     end
+  rescue SchedulingBookingChange::ManualResultMismatch
+    halt 409, "Google カレンダーの今の予定と食い違うため記録できません。元のカレンダーを確認してください。"
   rescue SchedulingBookingChange::Conflict
     halt 409, "依頼の状態が変わりました。予約変更の画面を開き直してください。"
   rescue SchedulingBookingChange::Unavailable, SchedulingConversationStore::UnreadableRecord
