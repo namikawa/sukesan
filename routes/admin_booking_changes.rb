@@ -37,7 +37,7 @@ helpers do
       ticket = owner_change_ticket(id)
       version = owner_change_form_version(ticket)
       dispatch_owner_change(owner_change_service(ticket), action, version)
-      AuditLog.record(:scheduling_booking_change, ip: remote_addr, target: "#{id} action=#{action}")
+      AuditLog.record(:scheduling_booking_change, ip: client_ip, target: "#{id} action=#{action}")
     end
   rescue SchedulingBookingChange::Conflict
     halt 409, "依頼の状態が変わりました。予約変更の画面を開き直してください。"

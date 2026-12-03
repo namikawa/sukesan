@@ -292,6 +292,46 @@ RSpec.describe FileTicketStore do
       .to eq(token => true)
   end
 
+  context "空き確認で週ファイルが読めないとき" do
+    let(:oldest_kept) { attempted_at - ((described_class::KEEP_WEEKS - 1) * 7 * 86_400) }
+    let(:old_path) { File.join(dir, (oldest_kept - (7 * 86_400)).strftime("tickets-%G-W%V.json")) }
+
+    before do
+      create_scheduling
+      mark_pending
+      allow(TicketStore).to receive(:backend).and_return(store)
+    end
+
+    it "保持範囲より古い破損ファイルを空として扱い、保持範囲内の未確認の予約を返す" do
+      File.write(old_path, "壊れた記録")
+
+      expect do
+        expect(TicketStore.pending_for_availability(now: attempted_at))
+          .to contain_exactly(a_hash_including("token" => token))
+      end.to output(/読み込み失敗 .*（空として扱います）/).to_stderr
+    end
+
+    it "保持範囲より古いファイルが I/O エラーで読めなくても、保持範囲内の未確認の予約を返す" do
+      File.write(old_path, cipher.encrypt("{}"))
+      allow(File).to receive(:read).and_call_original
+      allow(File).to receive(:read).with(old_path).and_raise(IOError)
+
+      expect do
+        expect(TicketStore.pending_for_availability(now: attempted_at))
+          .to contain_exactly(a_hash_including("token" => token))
+      end.to output(/古い週ファイルの読み込み失敗 .*IOError/).to_stderr
+    end
+
+    it "保持範囲内の最古の週が破損しているときは、空き確認を中止する" do
+      File.write(File.join(dir, oldest_kept.strftime("tickets-%G-W%V.json")), "壊れた記録")
+
+      expect do
+        expect { PendingSchedulingSlots.events(connection_id: "test-calendar", now: attempted_at) }
+          .to raise_error(PendingSchedulingSlots::Unavailable)
+      end.to output(/未確認の予約枠の読み込み失敗: FileTicketStore::UnreadableBucket/).to_stderr
+    end
+  end
+
   context "夏時間へ切り替わるタイムゾーン" do
     around do |example|
       zone = ENV.fetch("TZ", nil)

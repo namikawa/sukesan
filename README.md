@@ -79,6 +79,8 @@ bin/server install|uninstall           # macOS: ログイン時の自動起動�
 - `file`（既定）: `data/` 配下のローカルファイル（0600・Atomic 書き込み）。単一ホスト前提で、開発・VM 運用向け。チケットは約 6 週で削除（発行のたびに古い週を消す）。保存先は `TICKETS_DIR` で変更できる（既定 `data/tickets`）。
 - `firestore`: Cloud Run など向け。チケットの状態遷移はトランザクションで処理し、物理削除は `purge_at` の TTL ポリシーに委ねる（設定しないと期限切れのチケットが残る）。単一インスタンス運用（`max-instances=1`）が前提。プロジェクト ID は `FIRESTORE_PROJECT_ID` → `GOOGLE_CLOUD_PROJECT` → `GCLOUD_PROJECT` の順に解決する。
 
+どちらの保存先でも、Slack で確定した予約の変更・取消について、結果の確認や連絡が残っているチケットは、上の期限を過ぎても解決まで残ります。
+
 日程調整の会話記録はチケットと別に保存し、案件の終了後も残ります。[会話記録の保存先](docs/scheduling-conversations.md#会話記録の保存先)
 
 ## Cloud Run デプロイ

@@ -167,9 +167,7 @@ class FileTicketStore
   end
 
   def read_old_bucket(key)
-    load_bucket(key, strict: true)
-  rescue UnreadableBucket
-    nil
+    load_bucket(key)
   rescue SystemCallError, IOError => e
     warn "[FileTicketStore] 古い週ファイルの読み込み失敗 #{key}: #{e.class}"
     nil
