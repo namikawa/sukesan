@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "../support/api_key_concurrency_examples"
+require_relative "../support/firestore_retry_jitter"
 require "stores/firestore_settings_store" if ENV["FIRESTORE_EMULATOR_HOST"]
 
 RSpec.describe "ファイル保存の API キー並行更新" do
@@ -11,10 +12,15 @@ RSpec.describe "ファイル保存の API キー並行更新" do
 end
 
 RSpec.describe "Firestore 保存の API キー並行更新", :firestore do
+  include FirestoreRetryJitter
+
   let(:firestore) { Google::Cloud::Firestore.new(project_id: "sukesan-spec-api-key-concurrency") }
   let(:document) { "test_settings/#{SecureRandom.hex(8)}" }
   let(:store) { FirestoreSettingsStore.new(defaults: SettingsStore::DEFAULT, firestore: firestore, document: document) }
-  before { allow(SettingsStore).to receive(:backend).and_return(store) }
+  before do
+    allow(SettingsStore).to receive(:backend).and_return(store)
+    add_firestore_retry_jitter(firestore)
+  end
   after { firestore.doc(document).delete }
 
   include_examples "API キーの並行更新"

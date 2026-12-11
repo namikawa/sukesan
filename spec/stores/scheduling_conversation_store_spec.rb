@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "scheduling_conversation_store"
+require_relative "../support/firestore_retry_jitter"
 
 RSpec.describe SchedulingConversationStore do
   let(:key) { SecureRandom.random_bytes(32) }
@@ -132,6 +133,7 @@ RSpec.describe SchedulingConversationStore do
 
     it "同じ送信メッセージに複数の会話が並行して登録された場合は1件だけ受理する" do
       ids = %w[first second].map { |operation_id| start_conversation(operation_id: operation_id).fetch("id") }
+      add_firestore_retry_jitter(firestore) if backend == "firestore"
       ready = Queue.new
       start = Queue.new
       attempts = ids.map do |id|
@@ -214,6 +216,8 @@ RSpec.describe SchedulingConversationStore do
   end
 
   context "Firestore", :firestore do
+    include FirestoreRetryJitter
+
     let(:firestore) { FirestoreClient.build }
     let(:collection) { "test_scheduling_conversations_#{SecureRandom.hex(8)}" }
 
