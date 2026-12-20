@@ -500,6 +500,13 @@ RSpec.describe "日程調整専用 API の会話" do
   end
 
   it "タイムゾーンの変更後も、開始時の期間を越える枠は所有者承認を待つ" do
+    # 依頼の記録は発行時のローカル時刻の週ごとのファイルに入り、UTC へ切り替えた後の返信は UTC の週までを探す。
+    # 日本時間の月曜 0〜9 時は UTC ではまだ前の週で記録が見つからないため、その間は時計を時差の分だけ進める。
+    now = Time.now
+    shift = now.strftime("%G-W%V") == now.getutc.strftime("%G-W%V") ? 0 : now.utc_offset
+    allow(Time).to receive(:now).and_wrap_original do |original, *args, **kwargs|
+      original.call(*args, **kwargs) + shift
+    end
     period = date.iso8601
     awaiting = offer(start(start_date: period, end_date: period))
     start_at = "#{date}T16:00:00Z"
