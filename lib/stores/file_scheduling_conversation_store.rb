@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
-require "tempfile"
 require_relative "../cross_process_lock"
+require_relative "../durable_file"
 
 class FileSchedulingConversationStore
   DEFAULT_TICKETS_DIR = File.expand_path("../../data/tickets", __dir__)
@@ -37,12 +37,6 @@ class FileSchedulingConversationStore
       raise IOError, "scheduling conversation directory must have mode 0700"
     end
 
-    Tempfile.create(["conversation-", ".tmp"], @directory) do |tmp|
-      tmp.chmod(0o600)
-      tmp.write(blob)
-      tmp.fsync
-      File.rename(tmp.path, path(key))
-    end
-    File.open(@directory, &:fsync)
+    DurableFile.replace(path(key), blob)
   end
 end

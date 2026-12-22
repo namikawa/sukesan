@@ -4,7 +4,7 @@ require "date"
 require "digest"
 require "fileutils"
 require "json"
-require "tempfile"
+require_relative "durable_file"
 require_relative "scheduling_conversation_store"
 require_relative "slack_scheduling_workflow"
 require_relative "slack_scheduling_worker_followup"
@@ -282,8 +282,7 @@ class SlackSchedulingWorker # rubocop:disable Metrics/ClassLength
     # 以前の開始 POST が成立している可能性がある場合は、今回の401でも元のキーとの紐付けを残す。
     raise unless fresh_binding && e.message == "401"
 
-    File.unlink(File.join(@directory, "#{operation}.json"))
-    File.open(@directory, &:fsync)
+    DurableFile.delete(File.join(@directory, "#{operation}.json"))
     raise Error, "日程調整専用キーを確認し、同じ操作IDと入力で再試行してください。", cause: nil
   end
 
@@ -518,12 +517,7 @@ class SlackSchedulingWorker # rubocop:disable Metrics/ClassLength
   end
 
   def write_json(name, data)
-    Tempfile.create(["slack-", ".tmp"], @directory) do |file|
-      file.write(JSON.generate(data))
-      file.fsync
-      File.rename(file.path, File.join(@directory, "#{name}.json"))
-    end
-    File.open(@directory, &:fsync)
+    DurableFile.replace(File.join(@directory, "#{name}.json"), JSON.generate(data))
   end
 
   def validate_file!(file)

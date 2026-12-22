@@ -102,13 +102,31 @@ RSpec.describe SlackSchedulingWorker do
     end
 
     it "初回の開始 POST に401が返った場合はキーを替えて同じ操作IDを使える" do
+      intent_present_at_sync = []
+      allow_any_instance_of(File).to receive(:fsync).and_wrap_original do |sync|
+        intent_present_at_sync << File.exist?(intent_path) if sync.receiver.path == @directory
+        sync.call
+      end
       fail_start(SchedulingAvailabilityClient::ConversationHTTPError.new("401"))
       expect { worker.start(**arguments) }.to raise_error(described_class::Error, /専用キーを確認/)
       expect(File).not_to exist(intent_path)
+      expect(intent_present_at_sync).to eq([true, false])
 
       allow(workflow).to receive(:start).with(**arguments)
                                         .and_yield(active.fetch("account"), "d" * 64).and_return(active)
       expect(worker.start(**arguments)).to eq(started)
+    end
+
+    it "初回の401で開始記録を削除した後の同期に失敗したら保存先のエラーを返す" do
+      expect(DurableFile).to receive(:delete).with(intent_path).and_call_original
+      allow_any_instance_of(File).to receive(:fsync).and_wrap_original do |sync|
+        raise Errno::EIO if sync.receiver.path == @directory && !File.exist?(intent_path)
+
+        sync.call
+      end
+      fail_start(SchedulingAvailabilityClient::ConversationHTTPError.new("401"))
+      expect { worker.start(**arguments) }.to raise_error(described_class::Error, described_class::INVALID_STORAGE)
+      expect(File).not_to exist(intent_path)
     end
 
     it "初回の受付結果が不明なら再試行で401が返っても紐付けを維持する" do
@@ -137,9 +155,11 @@ RSpec.describe SlackSchedulingWorker do
     end
 
     it "新規の紐付けの保存結果を確かめられなかったときは後から401でも紐付けを維持する" do
-      allow(worker).to receive(:write_json).and_wrap_original do |write, name, value|
-        write.call(name, value)
-        raise IOError if value.key?("binding")
+      expect(DurableFile).to receive(:replace).with(intent_path, kind_of(String)).and_call_original
+      allow_any_instance_of(File).to receive(:fsync).and_wrap_original do |sync|
+        raise IOError if sync.receiver.path == @directory
+
+        sync.call
       end
       fail_start(SchedulingAvailabilityClient::ConversationHTTPError.new("401"))
       expect { worker.start(**arguments) }.to raise_error(described_class::Error, described_class::INVALID_STORAGE)
