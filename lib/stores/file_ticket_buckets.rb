@@ -3,7 +3,7 @@
 require "fileutils"
 require "json"
 require "openssl"
-require "tempfile"
+require_relative "../durable_file"
 
 # 発行週ごとに暗号化したチケットファイルを読み書きする。
 module FileTicketBuckets
@@ -36,32 +36,9 @@ module FileTicketBuckets
     directory = dir
     FileUtils.mkdir_p(directory, mode: 0o700)
     path = File.join(directory, "tickets-#{key}.json")
-    Tempfile.create(["tickets-#{key}-", ".tmp"], directory) do |tmp|
-      tmp.chmod(0o600)
-      tmp.write(@cipher.encrypt(JSON.generate(data)))
-      tmp.fsync
-      File.rename(tmp.path, path)
-    end
-    sync_bucket_directory(directory, required: require_sync)
+    DurableFile.replace(path, @cipher.encrypt(JSON.generate(data)), require_sync:)
   rescue SystemCallError, IOError => e
     warn "[FileTicketStore] 書き込み失敗: #{e.class}"
     raise FileTicketStore::UnwritableBucket, "チケットの保存を確認できません", cause: nil
-  end
-
-  # rename 後は置き換え済みなので、同期だけを再試行する。秘書の記録と予約取消では
-  # 同期完了を Google 操作の条件にし、それ以外は従来の rename 成功時の扱いを保つ。
-  def sync_bucket_directory(directory, required:)
-    retried = false
-    begin
-      File.open(directory, &:fsync)
-    rescue SystemCallError, IOError => e
-      unless retried
-        retried = true
-        retry
-      end
-      raise if required
-
-      warn "[FileTicketStore] 置き換え済みファイルのディレクトリ同期に失敗: #{e.class}"
-    end
   end
 end

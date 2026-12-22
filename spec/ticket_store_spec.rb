@@ -242,7 +242,7 @@ RSpec.describe TicketStore do
       end
       expect do
         expect(described_class.use!(token, attrs: {}, now: now)).to be(true)
-      end.to output(/ディレクトリ同期に失敗/).to_stderr
+      end.to output("[DurableFile] ディレクトリ同期に失敗: Errno::EIO\n").to_stderr
       expect(described_class.find(token, now: now)).to include("status" => "used")
     end
 

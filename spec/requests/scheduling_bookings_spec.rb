@@ -49,6 +49,17 @@ RSpec.describe "日程調整専用 API での予約と結果照会" do
     post "/api/v1/bookings/#{id}/cancel", "{}", auth.merge("HTTP_AUTHORIZATION" => "Bearer #{normal_key}")
   end
 
+  def fail_next_directory_sync
+    failed = false
+    allow_any_instance_of(File).to receive(:fsync).and_wrap_original do |sync|
+      if sync.receiver.path == TestEnvironment::TICKETS_DIR && !failed
+        failed = true
+        raise Errno::EIO
+      end
+      sync.call
+    end
+  end
+
   it "再起動前の鍵で保存されたファイルがあっても照会専用の検索は候補を返す" do
     previous_store = FileTicketStore.new(cipher: TokenCipher.new("x" * 32), dir: TestEnvironment::TICKETS_DIR)
     previous_store.create
@@ -100,6 +111,20 @@ RSpec.describe "日程調整専用 API での予約と結果照会" do
     issue
     expect(JSON.parse(last_response.body)).to include("query_only" => false, "reason" => nil)
     expect(a_request(:post, /googleapis/)).not_to have_been_made
+  end
+
+  it "送信前の保留記録のディレクトリ同期に失敗したら、再送しても Google に作成を要求しない" do
+    inserted
+    stub_request(:get, %r{googleapis\.com/calendar/v3/calendars/primary/events/\w+$}).to_return(status: 404)
+    id = issue
+    fail_next_directory_sync
+
+    expect(book(id)).to include("status" => "unknown")
+    expect(TicketStore.scheduling_pending).to contain_exactly(
+      a_hash_including("status" => "scheduling_pending", "token" => SchedulingBookingService.internal_token(id))
+    )
+    expect(book(id)).to include("status" => "unknown")
+    expect(inserted).not_to have_been_requested
   end
 
   it "初回の確定では監査と通知を行い、再照会と再送で重ねない" do
@@ -212,32 +237,14 @@ RSpec.describe "日程調整専用 API での予約と結果照会" do
         .with(query: { "sendUpdates" => "none" }).to_return(status: 204)
     end
 
-    def fail_directory_sync(times)
-      allow_any_instance_of(File).to receive(:fsync).and_wrap_original do |sync|
-        if sync.receiver.path == TestEnvironment::TICKETS_DIR && times.positive?
-          times -= 1
-          raise Errno::EIO
-        end
-        sync.call
-      end
-    end
-
     before do
       inserted
       target
       removed
     end
 
-    it "同期を再試行して保存を確認できれば Google の削除も一度だけ完了する" do
-      fail_directory_sync(1)
-      cancel(target)
-      expect(last_response.status).to eq(200)
-      expect(lookup(request_id)).to include("status" => "cancelled", "google_deleted" => true)
-      expect(removed).to have_been_requested.once
-    end
-
     it "確認できなければ削除は未実行と応答・通知し、照会と手動確認を案内する" do
-      fail_directory_sync(2)
+      fail_next_directory_sync
       allow(AuditLog).to receive(:record)
       allow(SlackNotifier).to receive(:notify)
       cancel(target)

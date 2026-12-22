@@ -14,6 +14,17 @@ RSpec.describe FileSettingsStore do
 
   include_examples "設定の排他更新"
 
+  it "置き換え後のディレクトリ同期に失敗したら例外を返す" do
+    allow_any_instance_of(File).to receive(:fsync).and_wrap_original do |sync|
+      raise Errno::EIO if sync.receiver.path == File.dirname(path)
+
+      sync.call
+    end
+
+    expect { store.save(business_start: "10:00") }.to raise_error(Errno::EIO)
+    expect(store.load).to include("business_start" => "10:00")
+  end
+
   # ロケール未設定（LANG を渡さない launchd / systemd 配下）を再現する。
   # Encoding.default_external= は $VERBOSE 時に警告を出すため抑止し、ensure で必ず元に戻す。
   def with_default_external(encoding)

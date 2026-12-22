@@ -25,6 +25,16 @@ module TestEnvironment
     end
   end
 
+  module FastDirectorySync
+    def self.enabled? = true
+
+    private
+
+    def full_fsync(file)
+      FastDirectorySync.enabled? ? file.fsync : super
+    end
+  end
+
   def self.reset!
     FileUtils.rm_rf([TICKETS_DIR, SCHEDULING_CONVERSATIONS_DIR])
     FileUtils.rm_f([SETTINGS_PATH, *TOKEN_PATHS.values])
@@ -52,5 +62,6 @@ Dotenv.define_singleton_method(:load) { |*| {} }
 FileTokenStore.send(:remove_const, :PATHS)
 FileTokenStore.const_set(:PATHS, TestEnvironment::TOKEN_PATHS)
 FileSettingsStore.prepend(TestEnvironment::SettingsPath)
+DurableFile.singleton_class.prepend(TestEnvironment::FastDirectorySync)
 
 at_exit { FileUtils.remove_entry(TestEnvironment::ROOT) }

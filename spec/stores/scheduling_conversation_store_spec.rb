@@ -166,6 +166,19 @@ RSpec.describe SchedulingConversationStore do
       expect { described_class.configure("short", backend: "file") }.to raise_error(ArgumentError, /32-byte key/)
     end
 
+    it "会話の置き換え後にディレクトリ同期に失敗したら例外を返す" do
+      id = start_conversation.fetch("id")
+      expect(DurableFile).to receive(:replace).and_call_original
+      allow_any_instance_of(File).to receive(:fsync).and_wrap_original do |sync|
+        raise Errno::EIO if sync.receiver.path == directory
+
+        sync.call
+      end
+
+      expect { update_conversation(id) { |record| record.merge("status" => "waiting") } }.to raise_error(Errno::EIO)
+      expect(fetch_conversation(id)).to include("status" => "waiting")
+    end
+
     it "0700 のディレクトリに 0600 のファイルで保存し、パスにも値にも生の識別子や PII を出さない" do
       record = start_conversation
       files = Dir.glob(File.join(directory, "*.enc"))

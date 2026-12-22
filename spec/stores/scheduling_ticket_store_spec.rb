@@ -385,6 +385,23 @@ RSpec.describe FileTicketStore do
     end.to output(/読み込み失敗/).to_stderr
   end
 
+  it "古い週の変更・取消記録を更新してディレクトリ同期に失敗したら例外を返す" do
+    prepare_booking_change
+    later = attempted_at + (90 * 86_400)
+    store.create(now: later)
+    allow_any_instance_of(File).to receive(:fsync).and_wrap_original do |sync|
+      raise Errno::EIO if sync.receiver.path == dir
+
+      sync.call
+    end
+    attrs = { "booking_change" => protected_change.merge("status" => "rescheduled", "protected" => false) }
+
+    expect do
+      expect { store.update_booking_change!(token, expected: protected_change, attrs:, now: later) }
+        .to raise_error(described_class::UnwritableBucket, "チケットの保存を確認できません")
+    end.to output("[FileTicketStore] 書き込み失敗: Errno::EIO\n").to_stderr
+  end
+
   context "予約前のファイル同期" do
     let(:steps) { [] }
     let(:failed_sync) { nil }
