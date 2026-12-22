@@ -1,10 +1,15 @@
 # 変更履歴
 
-## [未リリース]
+## [1.3.1] - 2026-12-23
+
+### 変更
+
+- 規格に反する形のリクエストを 400 で拒む。URL に日本語などを `%` で符号化せずに書いたものや、`Host` ヘッダが 2 つあるものが当たる（puma を 8.2.0 に上げたため）。
 
 ### 修正
 
 - 保存や連携の解除の直後に OS が突然止まると、前の状態に戻ることがあった問題。対象は、ファイル保存（`STORE_BACKEND=file`）の設定と Google・Outlook の連携情報。macOS では、予約の記録・日程調整の会話と、Slack ワーカーの進行状況（`STORE_BACKEND` によらない）も対象だった。
+- jwt を 3.5.0 に上げる（数値でない `nbf` で有効期間の開始の検証をすり抜けられる、1 件の advisory の修正。SUKESAN は JWT を検証しないため影響を受けない）。
 
 ## [1.3.0] - 2026-12-04
 
@@ -211,6 +216,7 @@
 - Google カレンダー（必須）。Outlook 同期を使う場合は Microsoft のアプリ登録
 - macOS（launchd）/ Linux（systemd）/ Cloud Run（`max-instances 1`）
 
+[1.3.1]: https://github.com/namikawa/sukesan/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/namikawa/sukesan/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/namikawa/sukesan/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/namikawa/sukesan/compare/v1.0.6...v1.1.0
