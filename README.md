@@ -114,7 +114,7 @@ bundle exec rspec          # テスト
 bundle exec rubocop        # Lint（-a で自動修正）
 ```
 
-- テストは `.env` を読み込まず、ダミーの環境変数と一時保存先を使う。
+- テストは `.env` を読み込まず、ダミーの環境変数と一時保存先を使う。実データに触れていないかは、`data/`・`log/`・`.env` へのアクセスを例外にするガードを先に読み込む `bundle exec ruby -r ./spec/support/protected_file_guard.rb -S rspec` で確かめられる。
 - `firestore` タグ付きの spec（ストアと HTTP リクエスト）はエミュレータ（`FIRESTORE_EMULATOR_HOST`）がある場合のみ実行される。CI と同じ対象は `bundle exec rspec --tag firestore` で実行する。`docker compose up --build` でアプリ＋エミュレータの本番相当も起動できる。
 - CSP 維持のため、ERB に inline `<script>` や inline イベントハンドラは書かず、JavaScript は `public/*.js` に分離して読み込む。
 - 構成: 起動設定と共通フィルタは `app.rb`、ルートは `routes/`、Web ヘルパは `helpers/`、ドメインロジックは `lib/`、ビューは `views/`、テストは `spec/`。
