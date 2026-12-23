@@ -7,11 +7,12 @@ require "openssl"
 require "socket"
 require "timeout"
 require "tmpdir"
+require "scheduling_availability_client"
 
 RSpec.describe "SUKESAN MCP stdio" do
   let(:script) { File.expand_path("../bin/sukesan-mcp", __dir__) }
   let(:guard) { File.expand_path("support/protected_file_guard.rb", __dir__) }
-  let(:key) { "d" * 64 }
+  let(:key) { @key }
   let(:title) { "カレンダーの予定の件名" }
   let(:query) { { start_date: "2026-12-01", end_date: "2026-12-31", duration_minutes: 30 } }
   let(:request_id) { "availability_de305d54-75b4-431b-adb2-eb6b9e546014" }
@@ -34,16 +35,24 @@ RSpec.describe "SUKESAN MCP stdio" do
     }
   end
 
-  around do |example|
-    Dir.mktmpdir("sukesan-mcp") do |dir|
-      @workdir = dir
-      @key_file = File.join(dir, "scheduling-key")
-      File.open(@key_file, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.puts(key) }
-      TCPServer.open("127.0.0.1", 0) do |api|
-        @api = api
-        example.run
-      end
-    end
+  before(:context) do
+    @idle_mcps = {}
+    @key = "d" * 64
+    @workdir = Dir.mktmpdir("sukesan-mcp")
+    @key_file = File.join(@workdir, "scheduling-key")
+    File.open(@key_file, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.puts(@key) }
+    @api = TCPServer.open("127.0.0.1", 0)
+  end
+
+  # 失敗したテストが残した接続を、次のテストの要求と取り違えないように捨てる。
+  before { @api.accept.close while @api.wait_readable(0) }
+
+  after(:context) do
+    @idle_mcps.each_value { |mcp| verify_shutdown(*mcp) }
+  ensure
+    @idle_mcps.each_value { |mcp| stop_mcp(*mcp) }
+    @api&.close
+    FileUtils.remove_entry(@workdir)
   end
 
   it "別の作業ディレクトリから起動し、stdio 経由の空き検索結果から予定名やキーを除く" do
@@ -472,7 +481,7 @@ RSpec.describe "SUKESAN MCP stdio" do
   it "信頼済みの IP アドレス証明書で HTTPS 接続する" do
     ssl_server, env = tls_api("127.0.0.1")
     with_api_response(result, server: ssl_server) do
-      with_mcp(env) do |stdin, stdout|
+      with_mcp(**env, shared: false) do |stdin, stdout|
         expect(call_search(stdin, stdout, query).fetch("structuredContent")).to eq(result)
       end
     end
@@ -481,7 +490,7 @@ RSpec.describe "SUKESAN MCP stdio" do
   it "証明書の IP アドレスが一致しない接続を拒否する" do
     ssl_server, env = tls_api("127.0.0.2")
     with_api_response(result, server: ssl_server) do |request|
-      with_mcp(env) do |stdin, stdout|
+      with_mcp(**env, shared: false) do |stdin, stdout|
         expect(call_search(stdin, stdout, query).fetch("isError")).to be true
       end
       expect(request.value).to be_nil
@@ -555,13 +564,11 @@ RSpec.describe "SUKESAN MCP stdio" do
   end
 
   it "接続失敗を読み取りタイムアウトと区別して伝える" do
-    Socket.open(:INET, :STREAM) do |socket|
-      socket.bind(Socket.sockaddr_in(0, "127.0.0.1"))
-      with_mcp("SUKESAN_MCP_API_PORT" => socket.local_address.ip_port.to_s) do |stdin, stdout|
-        response = call_search(stdin, stdout, query)
-        expect(response.fetch("isError")).to be true
-        expect(response.dig("content", 0, "text")).to eq("ローカルの SUKESAN API に接続できませんでした。")
-      end
+    # ポート 1 は待ち受けが無く、OS によらず接続がすぐに拒否される。
+    with_mcp("SUKESAN_MCP_API_PORT" => "1", shared: false) do |stdin, stdout|
+      response = call_search(stdin, stdout, query)
+      expect(response.fetch("isError")).to be true
+      expect(response.dig("content", 0, "text")).to eq("ローカルの SUKESAN API に接続できませんでした。")
     end
   end
 
@@ -577,8 +584,11 @@ RSpec.describe "SUKESAN MCP stdio" do
   end
 
   it "実行ユーザー以外に読めるキーファイルで起動を拒否する" do
-    File.chmod(0o644, @key_file)
-    stdout, stderr, status = Open3.capture3(mcp_env, RbConfig.ruby, "-r", guard, script, chdir: @workdir)
+    readable_key_file = File.join(@workdir, "readable-key")
+    File.write(readable_key_file, key)
+    File.chmod(0o644, readable_key_file)
+    env = mcp_env.merge("SUKESAN_MCP_KEY_FILE" => readable_key_file)
+    stdout, stderr, status = Open3.capture3(env, RbConfig.ruby, "-r", guard, script, chdir: @workdir)
 
     expect(status).not_to be_success
     expect(stdout).to be_empty
@@ -587,15 +597,21 @@ RSpec.describe "SUKESAN MCP stdio" do
     expect(@api.wait_readable(0)).to be_nil
   end
 
-  ["", "0", "-1", "1.5", " 1", "3601", "invalid"].each do |value|
-    it "読み取りタイムアウトの無効な指定 #{value.inspect} で起動を拒否する" do
-      env = mcp_env.merge("SUKESAN_MCP_READ_TIMEOUT" => value)
-      stdout, stderr, status = Open3.capture3(env, RbConfig.ruby, "-r", guard, script, chdir: @workdir)
+  it "読み取りタイムアウトの指定が無効なら、固定メッセージだけを出して起動を拒否する" do
+    env = mcp_env.merge("SUKESAN_MCP_READ_TIMEOUT" => "0")
+    stdout, stderr, status = Open3.capture3(env, RbConfig.ruby, "-r", guard, script, chdir: @workdir)
 
-      expect(status).not_to be_success
-      expect(stdout).to be_empty
-      expect(stderr.force_encoding("UTF-8"))
-        .to eq("SUKESAN_MCP_READ_TIMEOUT に 1〜3600 の整数（秒）を指定してください。\n")
+    expect(status).not_to be_success
+    expect(stdout).to be_empty
+    expect(stderr.force_encoding("UTF-8"))
+      .to eq("SUKESAN_MCP_READ_TIMEOUT に 1〜3600 の整数（秒）を指定してください。\n")
+  end
+
+  ["", "0", "-1", "1.5", " 1", "3601", "invalid"].each do |value|
+    it "読み取りタイムアウトの無効な指定 #{value.inspect} を設定エラーにする" do
+      expect { SchedulingAvailabilityClient.new(env: { "SUKESAN_MCP_READ_TIMEOUT" => value }) }
+        .to raise_error(SchedulingAvailabilityClient::ConfigurationError,
+                        "SUKESAN_MCP_READ_TIMEOUT に 1〜3600 の整数（秒）を指定してください。")
     end
   end
 
@@ -617,17 +633,29 @@ RSpec.describe "SUKESAN MCP stdio" do
     }
   end
 
-  def with_mcp(env = {})
-    command = [RbConfig.ruby, "-r", guard, script]
-    Open3.popen3(mcp_env.merge(env), *command, chdir: @workdir) do |stdin, stdout, stderr, process|
-      stdout.set_encoding("UTF-8")
-      initialize_mcp(stdin, stdout)
-      yield stdin, stdout
-      verify_shutdown(stdin, stdout, stderr, process)
-    end
+  # shared: true なら、同じ env のテストで起動済みのプロセスを使い回す。
+  # 最後まで成功したときだけ @idle_mcps に戻し、失敗したテストの状態を次に持ち越さない。
+  def with_mcp(shared: true, **env)
+    idle = @idle_mcps.delete(env) if shared
+    mcp = idle || Open3.popen3(mcp_env.merge(env), RbConfig.ruby, "-r", guard, script, chdir: @workdir)
+    stdin, stdout, = mcp
+    initialize_mcp(stdin, stdout) unless idle
+    yield stdin, stdout
+    return verify_shutdown(*mcp) unless shared
+
+    verify_no_output(*mcp)
+    @idle_mcps[env] = mcp
+  ensure
+    stop_mcp(*mcp) unless mcp.equal?(@idle_mcps[env])
+  end
+
+  def verify_no_output(_stdin, stdout, stderr, _process)
+    expect(stdout.wait_readable(0)).to be_nil
+    expect(stderr.wait_readable(0)).to be_nil
   end
 
   def initialize_mcp(stdin, stdout)
+    stdout.set_encoding("UTF-8")
     info = rpc(stdin, stdout, 1, "initialize",
                { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "spec", version: "1" } })
     expect(info.dig("serverInfo", "name")).to eq("sukesan")
@@ -641,6 +669,15 @@ RSpec.describe "SUKESAN MCP stdio" do
       expect(stderr.read).to be_empty
       expect(process.value).to be_success
     end
+  end
+
+  def stop_mcp(*pipes, process)
+    Process.kill(:KILL, process.pid) if process.alive?
+  rescue Errno::ESRCH
+    nil # 確認と同時に終了していた場合。
+  ensure
+    process.join
+    pipes.each(&:close)
   end
 
   def call_search(stdin, stdout, arguments, id: 3)
